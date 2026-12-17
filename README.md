@@ -18,8 +18,9 @@ PC:  avs.service (FastAPI + a small Rust library)  +  `avs` command for the agen
 ## Requirements
 - A Linux PC with Python 3.10+ and a Rust toolchain ([rustup](https://rustup.rs), Rust 1.85+ for edition 2024). Developed on Arch; nothing is
   distribution-specific, but only Linux has been tried. The daemon needs Linux pidfds and `close_range` (kernel 5.11+).
-- An Android phone (8.0+). To build the apps: a JDK (17+) and the Android SDK command-line tools (build-tools 35, platform 35, under `~/Android/sdk` or
-  `$ANDROID_HOME`). AVS Code also needs the Android NDK. There are no prebuilt APKs.
+- An Android phone (8.0+). Signed APKs of both apps are on the [Releases](https://github.com/Craterbrain/agent-view-and-send/releases) page. To build them
+  yourself instead: a JDK (17+) and the Android SDK command-line tools (build-tools 35, platform 35, under `~/Android/sdk` or `$ANDROID_HOME`); AVS Code also
+  needs the Android NDK.
 - Optional: [Hugo](https://gohugo.io/) (rendering Markdown), [cloudflared](https://github.com/cloudflare/cloudflared) (reaching the PC away from home),
   `qrencode` (a QR code for pairing), `notify-send` (a desktop note when the phone sends something), the
   [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and [Codex](https://github.com/openai/codex) CLIs (the chat tabs).
@@ -39,16 +40,26 @@ The first start writes `~/.config/avs/config.json` (mode 600) with a fresh token
 allow the ports once, for example `sudo ufw allow from 192.168.0.0/16 to any port 8787,8788 proto tcp` (8788 is AVS Code's encrypted port; the tunnel needs
 neither). After pulling a new version, rebuild the Rust library and run `avs restart`.
 
-On the phone: build the app with `android/build.sh` (plain SDK tools, no Gradle; it signs with a throwaway debug key it creates on first run), then
-`adb install -r android/build/avs.apk`, or `avs send android/build/avs.apk` once one copy is installed. Open it and paste the `avs://pair?…` link once (or open that
-link on the phone). Share any file to **AVS** from another app to send it to the PC.
+On the phone: install `avs-<version>.apk` from [Releases](https://github.com/Craterbrain/agent-view-and-send/releases) (open it on the phone, or
+`adb install` it; check it against the release's `SHA256SUMS`). Or build it with `android/build.sh` (plain SDK tools, no Gradle; it signs with a throwaway debug
+key it creates on first run) and `adb install -r android/build/avs.apk`. Open the app and paste the `avs://pair?…` link once (or open that link on the phone).
+Share any file to **AVS** from another app to send it to the PC.
+
+Release APKs and your own builds are signed with different keys, so Android will not update one with the other: uninstall first when switching (pair again
+afterwards). Release signing certificates (SHA-256):
+- AVS `6d98da97686cc8fe8e60bc60edcdb8167a3a1e335b6c3ce67a53860a8329986c`
+- AVS Code `32118ca466be03efd430ae1abc1b7196a750a7eb29142ea868911f82d6385ea5`
+
+Check with `apksigner verify --print-certs FILE.apk`.
 
 ### AVS Code (optional)
+Install `avs-code-<version>.apk` from [Releases](https://github.com/Craterbrain/agent-view-and-send/releases), then on the PC:
 ```
-code-app/tools/fetch-libghostty.sh     # Ghostty's terminal library for the phone and the PC, checked against its SHA256SUMS
-code-app/build.sh                      # code-app/build/avs-code.apk
-adb install -r code-app/build/avs-code.apk
+code-app/tools/fetch-libghostty.sh     # Ghostty's terminal library (phone and PC copies), checked against its SHA256SUMS
+avs restart                            # picks up the PC copy
 ```
+To build the app yourself, run the same fetch, then `code-app/build.sh` and `adb install -r code-app/build/avs-code.apk`.
+
 `fetch-libghostty.sh` downloads prebuilt libghostty-vt from GitHub releases; `code-app/tools/build-libghostty.sh` builds it from Ghostty's signed source instead
 (needs zig and minisign). The PC copy in `code-app/native/pc/` lets AVS keep a mirror of each terminal screen, so a phone that reconnects sees the screen as it
 was; restart AVS after fetching it. Pair AVS Code with the same `avs pair` link.
