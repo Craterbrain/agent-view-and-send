@@ -6,34 +6,62 @@ Lets an AI agent running on your PC **show you things on your Android phone** (a
 - **View** tab: whatever the agent last showed. Markdown renders as a small e-reader with a Contents drawer, and follows the agent's edits live.
 - **Files** tab: files from the agent (an `.apk` gets an Install button) and a place to send files back.
 - **Comments**: every rendered Markdown page has a comment box, and every checklist item has its own. The agent reads them with `avs comments`.
+- **AVS Code** (a second, native app): Claude Code and Codex chats, real terminals on the PC, and Claude's permission prompts and questions, all from the phone.
 
 ```
 Android app (WebView shell) ──► home Wi-Fi: http://PC:8787
                             └─► anywhere: Cloudflare quick tunnel (cloudflared, no account)
                                 the tunnel address is posted to a secret ntfy topic that the phone reads
-PC:  avs.service (FastAPI)  +  `avs` command for the agent  +  ~/AVS/{outbox,inbox,view}
+PC:  avs.service (FastAPI + a small Rust library)  +  `avs` command for the agent  +  ~/AVS/{outbox,inbox,view}
 ```
 
 ## Requirements
-- A Linux PC with Python 3.10+. Developed on Arch; nothing is distribution-specific, but only Linux has been tried.
-- An Android phone (8.0+). To build the app: a JDK (17+) and the Android SDK command-line tools (build-tools 35, platform 35, under `~/Android/sdk` or `$ANDROID_HOME`). There is no prebuilt APK.
+- A Linux PC with Python 3.10+ and a Rust toolchain ([rustup](https://rustup.rs), Rust 1.85+ for edition 2024). Developed on Arch; nothing is
+  distribution-specific, but only Linux has been tried. The daemon needs Linux pidfds and `close_range` (kernel 5.11+).
+- An Android phone (8.0+). To build the apps: a JDK (17+) and the Android SDK command-line tools (build-tools 35, platform 35, under `~/Android/sdk` or
+  `$ANDROID_HOME`). AVS Code also needs the Android NDK. There are no prebuilt APKs.
 - Optional: [Hugo](https://gohugo.io/) (rendering Markdown), [cloudflared](https://github.com/cloudflare/cloudflared) (reaching the PC away from home),
-  `qrencode` (a QR code for pairing), `notify-send` (a desktop note when the phone sends something).
+  `qrencode` (a QR code for pairing), `notify-send` (a desktop note when the phone sends something), the
+  [Claude Code](https://docs.anthropic.com/en/docs/claude-code) and [Codex](https://github.com/openai/codex) CLIs (the chat tabs).
 
 ## Install
-On the PC:
+On the PC, from a clone of this repository:
 ```
 python -m venv .venv && .venv/bin/pip install -r requirements.txt
+cargo build --release --locked --manifest-path native/Cargo.toml   # native/target/release/libavs_chat.so; AVS will not start without it
 ln -s "$PWD/avs.sh" ~/.local/bin/avs                                  # the command the agent runs
 mkdir -p ~/.config/systemd/user && sed "s|@DIR@|$PWD|g" contrib/avs.service > ~/.config/systemd/user/avs.service
 systemctl --user daemon-reload && systemctl --user enable --now avs
+systemctl --user status avs           # running? (journalctl --user -u avs shows why if not)
 avs pair                               # prints the pairing QR and avs://pair?… link (it is the key to your files; keep it private)
 ```
-For the home-Wi-Fi path allow the port once, for example `sudo ufw allow from 192.168.0.0/16 to any port 8787 proto tcp` (the tunnel does not need it).
+The first start writes `~/.config/avs/config.json` (mode 600) with a fresh token; the comments in `avs/core.py` describe every setting. For the home-Wi-Fi path
+allow the ports once, for example `sudo ufw allow from 192.168.0.0/16 to any port 8787,8788 proto tcp` (8788 is AVS Code's encrypted port; the tunnel needs
+neither). After pulling a new version, rebuild the Rust library and run `avs restart`.
 
-On the phone: build and install the app with `android/build.sh` (plain SDK tools, no Gradle; it signs with a throwaway debug key it creates on first run),
-then `adb install -r android/build/avs.apk`. Open it and paste the `avs://pair?…` link once (or open that link on the phone). Share any file to **AVS** from another
-app to send it to the PC.
+On the phone: build the app with `android/build.sh` (plain SDK tools, no Gradle; it signs with a throwaway debug key it creates on first run), then
+`adb install -r android/build/avs.apk`, or `avs send android/build/avs.apk` once one copy is installed. Open it and paste the `avs://pair?…` link once (or open that
+link on the phone). Share any file to **AVS** from another app to send it to the PC.
+
+### AVS Code (optional)
+```
+code-app/tools/fetch-libghostty.sh     # Ghostty's terminal library for the phone and the PC, checked against its SHA256SUMS
+code-app/build.sh                      # code-app/build/avs-code.apk
+adb install -r code-app/build/avs-code.apk
+```
+`fetch-libghostty.sh` downloads prebuilt libghostty-vt from GitHub releases; `code-app/tools/build-libghostty.sh` builds it from Ghostty's signed source instead
+(needs zig and minisign). The PC copy in `code-app/native/pc/` lets AVS keep a mirror of each terminal screen, so a phone that reconnects sees the screen as it
+was; restart AVS after fetching it. Pair AVS Code with the same `avs pair` link.
+
+To answer Claude Code's permission prompts and `AskUserQuestion` questions from the phone, for Claude sessions you start yourself, add the hook to
+`~/.claude/settings.json` (sessions AVS starts get it automatically):
+```json
+{"hooks": {
+  "PermissionRequest": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 -I /path/to/avs/hooks/claude_hook.py", "timeout": 960}]}],
+  "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "python3 -I /path/to/avs/hooks/claude_hook.py", "timeout": 960}]}]
+}}
+```
+The hook waits up to 15 minutes (`AVS_CLAUDE_WAIT`) for an answer; "Answer on PC", no answer, or AVS not running all fall back to Claude Code's own prompt.
 
 ## Using it
 These are the commands an agent runs. They use the folder `~/AVS` directly, so they need no network.
@@ -84,6 +112,32 @@ The optional **Chat** tab is a phone-sized client for [OpenCode](https://opencod
 
 The **Codex** tab is the same kind of chat for the [Codex CLI](https://github.com/openai/codex) on the PC, and needs nothing but `codex` on the PATH (or `"codex": "/path/to/codex"` in the config); the tab is hidden when it is not found. AVS runs one `codex app-server` itself and relays it over a WebSocket (`/codex-ws`, same pairing cookie and tunnel as the rest), exposing only the chat methods. It has a drawer of chats (search, grouped by day), streamed replies with commands and file edits folded into steps, a composer with attachments (the + button, paste or drag: pictures go to Codex as images, other files are saved to the inbox and named in the message), a model picker, and Stop. Codex runs permissively: chats start with no approval policy and full access, and AVS answers Codex's command, file-edit, permission and MCP approval requests itself, so only Codex's own questions come up as cards (one nobody answered is shown again when the phone reconnects). Treat the tab as full control of the PC. The chart button shows usage: plan limit windows with when they reset, context and tokens for the open chat, and a banner above the composer once a limit is nearly or fully used. Typing `/` opens the command menu: `/new`, `/model`, `/compact`, `/review` (uncommitted changes, or `/review what to look for`), `/undo` (drops the last message from the chat; files are not reverted), `/fork`, `/rename`, `/stop`, `/usage` and `/reload`, plus every Codex skill (`/imagegen`, …) which starts a turn with that skill attached. `"codex_directory"` is where new chats start (default: the home folder).
 
+### AVS Code
+AVS Code is a native app for running agents on the PC from the phone. It talks to the same AVS server, at home over its own pinned-TLS port and away from home
+through the tunnel.
+
+- **Claude** chats run the `claude` CLI on the PC (`"claude"` in the config if it is not on the PATH; new chats start in `"claude_directory"`, default the home
+  folder). Replies stream in, tool steps fold into one line, and permission prompts and questions appear as cards above the composer with the choices to tap.
+  Chats from your own Claude sessions on the PC show up too, read from their transcripts.
+- **Codex** chats work as in the Codex tab above.
+- **Terminals**: the terminal button opens a real shell, `claude` or `codex` in a terminal on the PC (up to `"terminal": {"max": 8}` at once). They keep running
+  while the phone is away and reconnect where they were; one shared shell is always a tap away. A terminal with no phone attached is closed after eight hours, and
+  one whose program has exited after ten minutes.
+- **sudo from the phone**: in an AVS terminal, `sudo` asks for the password in a secure sheet on the phone. The phone checks the PC's key from the pairing link
+  and the password travels encrypted end to end, even through the tunnel.
+
+### Restarting AVS
+Use `avs restart` rather than restarting the service directly. It first checks for work a restart would break: running Codex turns and background commands,
+Claude chats mid-turn, unanswered questions and live terminals. If an agent runs it from inside an AVS chat, it waits for that turn to finish and compacts
+that chat before restarting. A separate unit then checks the new process answers (`journalctl --user -u avs-guarded-restart -f`).
+
+```
+avs restart --check        # list what would block a restart; changes nothing
+avs restart                # restart when nothing is blocked
+avs restart --no-compact   # keep the checks, skip compacting the requesting chat
+avs restart --force        # skip checks and compaction; can interrupt other sessions
+```
+
 ## Safety
 AVS gives a paired phone access to a folder on your PC and lets an agent put pages in front of you, so read this before you use it.
 
@@ -91,11 +145,14 @@ AVS gives a paired phone access to a folder on your PC and lets an agent put pag
   code contain it: treat them like a password. The tunnel address is public but useless without the token.
 - **Who can connect.** Direct connections are limited to this PC and private home-network addresses (`allow` in the config). Away from home, traffic arrives through
   the tunnel from this machine, so the token is the only guard there.
-- **Encryption: not end to end, and not on the home network.** The access token is a password, not an encryption key; it does not encrypt anything. On the home
+- **Encryption in the AVS (WebView) app: not end to end, and not on the home network.** The access token is a password, not an encryption key; it does not encrypt anything. On the home
   network the phone talks to the PC over plain `http://`, which is **not encrypted**: anyone on the same Wi-Fi who can capture traffic can read it, including the token.
   Away from home the address is `https://…trycloudflare.com`, so the phone-to-Cloudflare leg is TLS, but Cloudflare ends the encryption and relays to your PC, so
   Cloudflare can see what passes through, token included. For real end-to-end encryption put the PC and phone on something like WireGuard or Tailscale and serve HTTPS
   yourself; AVS does not do that.
+- **AVS Code** connects at home over TLS to port 8788 and checks the PC's certificate against the fingerprint in the pairing link. Away from home it goes through
+  the tunnel like the other app, so Cloudflare sees that traffic, except sudo passwords, which are encrypted end to end.
+- **The chat tabs and terminals are full control of the PC.** Anyone holding the pairing link can run commands as you. Pair only your own phone.
 - **Tunnel only (opt-in).** If you would rather never use plain http, set `"tunnel_only": true` in `~/.config/avs/config.json`, restart the service and run `avs pair`
   again. The PC then listens on itself only (nothing on the home network can connect), the pairing link carries no home-network address, and the phone always uses the
   https tunnel. It needs cloudflared and `"relay": true`, is slower, and trusts Cloudflare as above. `avs status` says which mode is on. The default is unchanged.
@@ -108,7 +165,8 @@ AVS gives a paired phone access to a folder on your PC and lets an agent put pag
 - **Not audited.** This is a personal tool shared as is. It has not had a security review. Run it on a machine and network where that is acceptable.
 
 ## Tests
-`.venv/bin/pip install -r requirements-dev.txt && .venv/bin/python -m pytest tests` (the Markdown tests are skipped if Hugo is not installed).
+Build the Rust library first (see Install), then `.venv/bin/pip install -r requirements-dev.txt && .venv/bin/python -m pytest tests` and
+`cargo test --manifest-path native/Cargo.toml`. The Markdown tests are skipped if Hugo is not installed, and the terminal screen tests if libghostty is not fetched.
 
 ## License
 MIT, see [LICENSE](LICENSE).

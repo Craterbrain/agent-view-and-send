@@ -1,4 +1,7 @@
 fastapi
-uvicorn
+uvicorn[standard]
+httptools
 httpx
 python-multipart
+websockets
+cryptography
