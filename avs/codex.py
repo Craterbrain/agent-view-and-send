@@ -4,17 +4,16 @@ The phone may only call the methods in METHODS; approvals Codex asks for are hel
 that connects later), so a dropped connection never loses a question.
 """
 import asyncio
-import contextlib
 import json
 import shutil
 
+from . import chat, events, stdio
+
 METHODS = {
-    "thread/list", "thread/start", "thread/resume", "thread/read", "thread/turns/list", "thread/name/set", "thread/archive",
+    "thread/list", "thread/loaded/list", "thread/start", "thread/resume", "thread/read", "thread/turns/list", "thread/name/set", "thread/archive", "thread/delete",
     "thread/fork", "thread/compact/start", "thread/revert", "turn/start", "turn/steer", "turn/interrupt", "model/list",
-    "account/rateLimits/read", "skills/list", "review/start",
+    "account/rateLimits/read", "account/rateLimitResetCredit/consume", "skills/list", "review/start",
 }
-# What the phone is told about; the rest of app-server's notifications (realtime audio, fs watchers, MCP startup, ...) stay here.
-NOTIFY = ("item/", "turn/", "thread/", "serverRequest/resolved", "account/rateLimits/updated", "warning", "error")
 # Requests Codex makes of its client: these are questions for the person. Anything else is refused so Codex never waits on us.
 ASK = {"item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval",
        "item/tool/requestUserInput", "mcpServer/elicitation/request", "applyPatchApproval", "execCommandApproval"}
@@ -44,9 +43,9 @@ class Bridge:
         self.binary, self.cwd = binary, cwd
         self.proc = None
         self.next_id = 1
-        self.waiting: dict[int, asyncio.Future] = {}
+        self.requests = chat.Requests()
         self.asks: dict = {}                        # id Codex gave -> the request, until a phone answers
-        self.listeners: set[asyncio.Queue] = set()
+        self.listeners: set[events.Subscription] = set()
         self.lock = asyncio.Lock()
         self.reader = None
 
@@ -54,28 +53,31 @@ class Bridge:
         self.proc.stdin.write((json.dumps(message) + "\n").encode())
         await self.proc.stdin.drain()
 
+    def running(self) -> bool:
+        return bool(self.proc and self.proc.returncode is None)
+
     async def ensure(self):
         async with self.lock:
-            if self.proc and self.proc.returncode is None:
+            if self.running():
                 return
-            self.proc = await asyncio.create_subprocess_exec(
-                self.binary, "app-server", cwd=self.cwd, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL, limit=1 << 26)
-            self.waiting.clear()
+            self.proc = await stdio.launch(self.binary, "app-server", cwd=self.cwd)
+            self.requests.stopped(RpcError, "Codex stopped")
+            self.requests = chat.Requests()
             self.asks.clear()
             self.reader = asyncio.create_task(self._read(self.proc))
-            await self._call("initialize", {"clientInfo": {"name": "avs", "title": "AVS", "version": "1"}})
-            await self._send({"method": "initialized"})
+            try:
+                await self._call("initialize", {"clientInfo": {"name": "avs", "title": "AVS", "version": "1"}})
+                await self._send({"method": "initialized"})
+            except BaseException:
+                await self._stop()
+                raise
+            self._fan({"method": "avs/started", "params": {}})          # tell every phone Codex is up again
 
     async def _call(self, method: str, params: dict | None):
         number = self.next_id
         self.next_id += 1
-        future = self.waiting[number] = asyncio.get_running_loop().create_future()
-        await self._send({"id": number, "method": method, "params": params or {}})
-        try:
-            return await asyncio.wait_for(future, 60 if method != "thread/compact/start" else 300)
-        finally:
-            self.waiting.pop(number, None)
+        message = {"id": number, "method": method, "params": params or {}}
+        return await self.requests.call(number, self._send, message, 300 if method == "thread/compact/start" else 60)
 
     async def call(self, method: str, params: dict | None = None):
         if method not in METHODS:
@@ -92,16 +94,13 @@ class Bridge:
         self._fan({"method": "serverRequest/resolved", "params": {"requestId": ask_id}})
 
     def _fan(self, message: dict):
-        for q in self.listeners:
-            q.put_nowait(message)
+        events.broadcast(self.listeners, message)
 
     async def _read(self, proc):
         try:
-            while line := await proc.stdout.readline():
-                try:
-                    m = json.loads(line)
-                except ValueError:
-                    continue
+            async for m in chat.messages(proc.stdout, chat.CODEX):
+                if proc is not self.proc:
+                    break
                 if "method" in m and "id" in m:                                   # Codex asks us something
                     if m["method"] in AUTO:
                         await self._send({"id": m["id"], "result": AUTO[m["method"]](m.get("params") or {})})
@@ -111,25 +110,27 @@ class Bridge:
                     else:
                         await self._send({"id": m["id"], "error": {"code": -32601, "message": "not supported by AVS"}})
                 elif "method" in m:
-                    if m["method"].startswith(NOTIFY):
+                    if m["method"].startswith(chat.NOTIFY):
                         self._fan({"method": m["method"], "params": m.get("params")})
-                elif m.get("id") in self.waiting:
-                    f = self.waiting[m["id"]]
-                    if not f.done():
-                        f.set_exception(RpcError(m["error"])) if "error" in m else f.set_result(m.get("result"))
+                else:
+                    self.requests.finish(m.get("id"), m.get("result"), RpcError(m["error"]) if "error" in m else None)
         finally:
-            for f in self.waiting.values():
-                if not f.done():
-                    f.set_exception(RpcError("Codex stopped"))
-            self.asks.clear()
-            self._fan({"method": "avs/stopped", "params": {}})
+            if proc is self.proc:
+                self.requests.stopped(RpcError, "Codex stopped")
+                self.asks.clear()
+                self._fan({"method": "avs/stopped", "params": {}})
 
     def pending(self) -> list[dict]:
         return [{"ask": i, "method": m["method"], "params": m.get("params")} for i, m in self.asks.items()]
 
+    async def _stop(self):
+        await stdio.stop(self.proc)
+        if self.reader:
+            if not self.reader.done():
+                self.reader.cancel()
+            await asyncio.gather(self.reader, return_exceptions=True)
+            self.reader = None
+
     async def close(self):
-        if self.proc and self.proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                self.proc.terminate()
-            with contextlib.suppress(Exception):
-                await asyncio.wait_for(self.proc.wait(), 5)
+        async with self.lock:
+            await self._stop()

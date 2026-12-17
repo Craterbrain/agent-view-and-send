@@ -16,6 +16,7 @@
   avs clean [--days N] [--dry-run]   delete outbox files older than N days (default: outbox_keep_days from the config; nothing if 0)
   avs clear                 empty the View tab
   avs pair                  show the pairing QR (scan it in the Android app) and the link
+  avs restart [--check | --no-compact | --force]   guard other work and compact this Codex or Claude chat if needed
   avs status | serve
 """
 import argparse
@@ -49,6 +50,11 @@ def main(argv=None):
     cl = sub.add_parser("clean"); cl.add_argument("--days", type=float); cl.add_argument("--dry-run", action="store_true")
     for n in ("clear", "pair", "status", "serve"):
         sub.add_parser(n)
+    restart = sub.add_parser("restart", help="check active sessions and restart the AVS user service")
+    modes = restart.add_mutually_exclusive_group()
+    modes.add_argument("--check", action="store_true", help="report blockers without compacting or restarting")
+    modes.add_argument("--no-compact", action="store_true", help="keep work checks but skip compaction")
+    modes.add_argument("--force", action="store_true", help="interrupt work and restart without checks or compaction")
     a = p.parse_args(argv)
 
     cfg = core.load_config()
@@ -143,6 +149,12 @@ def main(argv=None):
             print("phone connects: " + ("through the https tunnel only (the home network is closed)" if cfg.get("tunnel_only")
                   else "on the home network first (plain http, not encrypted), else through the https tunnel"))
             print("alerts: " + ("through UnifiedPush (the ntfy app on the phone)" if cfg.get("push_endpoint") else "through the ntfy topic (the app's own listener)"))
+        elif a.cmd == "restart":
+            from . import restart
+            try:
+                restart.request(cfg, a)
+            except Exception as exc:
+                sys.exit(f"avs: {exc}")
         elif a.cmd == "serve":
             from . import server
             server.main()

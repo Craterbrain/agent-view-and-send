@@ -9,6 +9,7 @@
 *{box-sizing:border-box}[hidden]{display:none!important}html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--ink);font:16px/1.4 system-ui,sans-serif;display:flex;flex-direction:column}
 main{flex:1;min-height:0;overflow:auto}
+#ccq{flex:0 0 auto;max-height:60vh;overflow:auto;padding:0 10px}#ccq:empty{display:none}#ccq .ccw{display:block;color:var(--mute);margin-bottom:4px}
 nav{display:flex;border-top:1px solid var(--line);background:var(--card);padding-bottom:env(safe-area-inset-bottom)}
 nav button{flex:1;padding:14px 8px;border:0;background:none;color:var(--mute);font:inherit;font-weight:600}
 nav button[aria-selected=true]{color:var(--acc);box-shadow:inset 0 3px var(--acc)}
@@ -58,7 +59,7 @@ section{padding:12px 16px}h2{font-size:13px;letter-spacing:.06em;text-transform:
  <div id="codex" role="tabpanel" hidden>
   <div id="xnone" class="empty">Codex is not set up. Install the Codex CLI on the PC (<code>codex</code> on PATH, or set <code>codex</code> in AVS's config).</div>
   <div id="xmain" hidden style="display:contents">
-   <div id="xbar"><button class="cicon" id="xburger" aria-label="Chats">&#9776;</button><span class="ttl" id="xttl">New chat</span><button class="cicon" id="xusage" aria-label="Usage" title="Usage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 20V10M12 20V4M19 20v-7"/></svg></button><button class="cicon" id="xnewb" aria-label="New chat">+</button></div>
+   <div id="xbar"><button class="cicon" id="xburger" aria-label="Chats">&#9776;</button><span class="ttl" id="xttl">New chat</span><button class="cicon" id="xpower" aria-label="Stop Codex" title="Stop Codex"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v9"/><path d="M7.05 7.05a7 7 0 1 0 9.9 0"/></svg></button><button class="cicon" id="xusage" aria-label="Usage" title="Usage"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 20V10M12 20V4M19 20v-7"/></svg></button><button class="cicon" id="xnewb" aria-label="New chat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg></button></div>
    <div id="xconn" hidden></div>
    <div id="xlimit" hidden></div>
    <div id="xscroll"><div id="xempty"><div class="logo">&#10043;</div><h1>What can Codex do?</h1><p>Codex on your PC</p></div><div id="xmsgs"></div></div>
@@ -72,8 +73,9 @@ section{padding:12px 16px}h2{font-size:13px;letter-spacing:.06em;text-transform:
   <div id="xtoast" hidden></div>
  </div>
 </main>
+<div id="ccq"></div>
 <nav><button id="tv" aria-selected="true">View<span class="dot" id="dv"></span></button><button id="tf" aria-selected="false">Files<span class="dot" id="df"></span></button><button id="to" aria-selected="false">Chat</button><button id="tx" aria-selected="false" hidden>Codex</button></nav>
-<script src="/static/chat.js"></script><script src="/static/codex.js"></script>
+<script src="/static/chat.js"></script><script src="/static/codex.js"></script><script src="/static/claude.js"></script>
 <script>
 const $=id=>document.getElementById(id);let tab="view",rev=0,seen={out:-1,view:0},last=null,lastBar="",cur={};      // cur: the page and scroll position the framed reader reports, so a live update can come back to the same place
 const liveSrc=src=>cur.file?src.slice(0,src.lastIndexOf("/")+1)+cur.file+(cur.y>0?"#avsy="+cur.y:""):src;
@@ -94,14 +96,15 @@ function render(s,force){last=s;const v=s.view,src=viewUrl(v);
   if(src&&$("frame").dataset.rev!==String(v.rev)){$("frame").dataset.rev=v.rev;$("frame").src=v.live?liveSrc(src):src}
   $("open").hidden=!src;if(src)$("open").href=src}
  const sig=s.outbox.map(f=>f.name+f.time).join();if(sig!==seen.sig){if(seen.sig!==undefined&&tab!=="files"&&s.outbox.length)$("df").classList.add("on");seen.sig=sig}
- $("outbox").innerHTML=rows("outbox",s.outbox);$("inbox").innerHTML=rows("inbox",s.inbox);AVSChat.start(s);AVSCodex.start(s);$("tx").hidden=!s.codex;$("to").hidden=!!s.codex&&!s.opencode_url;pushBar()}
+ $("outbox").innerHTML=rows("outbox",s.outbox);$("inbox").innerHTML=rows("inbox",s.inbox);AVSChat.start(s);AVSCodex.start(s);AVSClaude.draw(s.claude);$("tx").hidden=!s.codex;$("to").hidden=!!s.codex&&!s.opencode_url;pushBar()}
 // Tell the Android app what its title bar should show (title, position, whether there is a contents menu, the address to open in a browser).
 function pushBar(){if(!(window.AVSApp&&AVSApp.bar))return;let t="Files",p="",n=false,u="";
  if(tab==="view"){t=$("title").textContent;p=$("pos").textContent;n=!$("burger").hidden;const o=$("open");u=o.hidden?"":o.href}
  else if(tab==="opencode"){t=AVSChat.title();n=true}
  else if(tab==="codex"){t=AVSCodex.title();n=true}
- const k=[t,p,n,u,tab].join("\u0001");if(k===lastBar)return;lastBar=k;AVSApp.bar(t,p,n,u);const oc=tab==="opencode"||tab==="codex";if(AVSApp.barActions)AVSApp.barActions(oc?"usage,new":"");else if(AVSApp.barAction)AVSApp.barAction(oc?"new":"")}
-AVSChat.onTitle(pushBar);AVSCodex.onTitle(pushBar);window.avsAction=()=>{if(tab==="opencode")AVSChat.newChat();else if(tab==="codex")AVSCodex.newChat()};window.avsUsage=()=>{if(tab==="opencode")AVSChat.usage();else if(tab==="codex")AVSCodex.usage()};      // the Android bar's right-hand buttons
+ let a="";if(tab==="codex")a=(AVSCodex.up()===false?"poweroff":"power")+",usage,new";else if(tab==="opencode")a="usage,new";
+ const k=[t,p,n,u,tab,a].join("\u0001");if(k===lastBar)return;lastBar=k;AVSApp.bar(t,p,n,u);if(AVSApp.barActions)AVSApp.barActions(a);else if(AVSApp.barAction)AVSApp.barAction(a.indexOf("new")>=0?"new":"")}
+AVSChat.onTitle(pushBar);AVSCodex.onTitle(pushBar);window.avsAction=()=>{if(tab==="opencode")AVSChat.newChat();else if(tab==="codex")AVSCodex.newChat()};window.avsUsage=()=>{if(tab==="opencode")AVSChat.usage();else if(tab==="codex")AVSCodex.usage()};window.avsPower=()=>{if(tab==="codex")AVSCodex.power()};      // the Android bar's right-hand buttons
 addEventListener("message",e=>{const f=$("frame"),m=e.data;if(e.source!==f.contentWindow||!m)return;
  if(m.avs==="scroll"){cur={file:m.file,y:m.y};return}
  if(m.avs==="comments?"){fetch("/api/comments?page="+encodeURIComponent(m.page),{cache:"no-store"}).then(r=>r.ok?r.json():{}).then(d=>f.contentWindow&&f.contentWindow.postMessage({avs:"comments",data:d},"*")).catch(()=>{});return}

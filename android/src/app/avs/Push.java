@@ -114,18 +114,17 @@ final class Push {
         } catch (Exception e) { return false; }
     }
 
-    private static boolean ping(String url, int ms) {
+    private static boolean ping(String url, int ms, String token) {
         try {
             HttpURLConnection h = (HttpURLConnection) new URL(url + "/api/ping").openConnection();
-            h.setConnectTimeout(ms); h.setReadTimeout(ms);
-            try (InputStream in = h.getInputStream()) { return h.getResponseCode() == 200 && new String(in.readAllBytes()).contains("\"avs\""); }
+            return app.avs.shared.PairedPing.check(h, token, ms);
         } catch (Exception e) { return false; }
     }
 
     /** The PC's address: the home network first, then the relay address that was last posted to the ntfy topic. */
     private static String reach(SharedPreferences p) {
         String lan = p.getString("lan", "");
-        if (!lan.isEmpty() && ping(lan, 1500)) return lan;
+        if (!lan.isEmpty() && ping(lan, 1500, p.getString("token", ""))) return lan;
         String ntfy = p.getString("ntfy", ""), topic = p.getString("topic", "");
         if (ntfy.isEmpty() || topic.isEmpty()) return "";
         try {
@@ -138,7 +137,7 @@ final class Push {
                     if (m.find()) last = m.group(1);
                 }
             }
-            return !last.isEmpty() && ping(last, 8000) ? last : "";
+            return !last.isEmpty() && ping(last, 8000, p.getString("token", "")) ? last : "";
         } catch (Exception e) { return ""; }
     }
 }

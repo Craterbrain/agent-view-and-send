@@ -3,3 +3,6 @@ __pycache__/
 android/build/
 android/debug.keystore
 .pytest_cache/
+code-app/build/
+code-app/debug.keystore
+/native/target/

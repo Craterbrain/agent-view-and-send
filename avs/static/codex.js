@@ -12,7 +12,7 @@ const store = { get(k) { try { return JSON.parse(localStorage.getItem("avs.codex
 
 const X = {
   started: false, dir: "", ws: null, tries: 0, calls: new Map(), n: 1, sessions: [], id: store.get("thread") || "", turns: [], items: new Map(),
-  running: "", busy: new Set(), asks: new Map(), models: [], model: store.get("model") || "", err: "", search: "", open: new Set(), limits: null, tokens: null, skills: [], files: [], slash: null, onTitle: null,
+  running: "", busy: new Set(), asks: new Map(), models: [], model: store.get("model") || "", err: "", search: "", open: new Set(), limits: null, tokens: null, skills: [], files: [], slash: null, onTitle: null, up: null,
 };
 
 // ---------- connection ----------
@@ -37,6 +37,27 @@ function rpc(method, params) {
     X.ws.send(JSON.stringify({ id, method, params: params || {} }));
   });
 }
+// Start or stop the codex app-server on the PC (not a Codex method: AVS handles it). The reply, and the avs/started|stopped it fans, set X.up.
+function control(cmd) {
+  return new Promise((resolve, reject) => {
+    if (!X.ws || X.ws.readyState !== 1) return reject(new Error("Not connected to your PC"));
+    const id = X.n++;
+    X.calls.set(id, { resolve, reject });
+    X.ws.send(JSON.stringify({ id, control: cmd }));
+  });
+}
+function setUp(up) { if (X.up === up) return; X.up = up; drawPower(); X.onTitle && X.onTitle(); }   // onTitle refreshes the app's native bar too
+async function power() {
+  if (X.up === false) { try { await control("start"); toast("Starting Codex…"); } catch (e) { toast(e.message); } return; }
+  if (X.running && !confirm("Stop Codex? This ends the current reply.")) return;
+  try { await control("stop"); toast("Codex stopped"); } catch (e) { toast(e.message); }
+}
+function drawPower() {
+  const b = $("xpower"); if (!b) return;
+  b.classList.toggle("on", X.up === true);
+  b.classList.toggle("off", X.up === false);
+  b.title = b.ariaLabel = X.up === false ? "Start Codex" : "Stop Codex";
+}
 function conn(t) { const c = $("xconn"); c.textContent = t; c.hidden = !t; }
 function toast(msg) { const t = $("xtoast"); t.textContent = msg; t.hidden = false; clearTimeout(toast.t); toast.t = setTimeout(() => t.hidden = true, 2800); }
 document.addEventListener("visibilitychange", () => {
@@ -54,10 +75,13 @@ function incoming(m) {
   const p = m.params || {};
   switch (m.method) {
     case "serverRequest/resolved": X.asks.delete(p.requestId); drawAsks(); break;
-    case "avs/stopped": X.running = ""; X.asks.clear(); drawAsks(); drawMsgs(); drawComposer(); break;
+    case "avs/status": X.asks.clear(); drawAsks(); setUp(!!p.running); break;
+    case "avs/started": setUp(true); break;
+    case "avs/stopped": X.running = ""; X.asks.clear(); setUp(false); drawAsks(); drawMsgs(); drawComposer(); break;
     case "account/rateLimits/updated": X.limits = p.rateLimits; drawLimit(); break;
     case "thread/tokenUsage/updated": if (p.threadId === X.id) X.tokens = p.tokenUsage; break;
     case "thread/started": case "thread/name/updated": case "thread/archived": loadList(); break;
+    case "thread/deleted": if (p.threadId === X.id) newChat(); loadList(); break;   // deleted here or elsewhere
     case "thread/status/changed":
       p.status && p.status.type === "active" ? X.busy.add(p.threadId) : X.busy.delete(p.threadId);
       drawList(); break;
@@ -257,11 +281,28 @@ async function fork() {
   try { const r = await rpc("thread/fork", { threadId: X.id }); await loadList(); await openThread(r.thread.id); toast("Forked into a new chat"); }
   catch (e) { toast("Couldn’t fork: " + e.message); }
 }
-async function rename(args) {
-  const go = async name => { name = String(name || "").trim(); if (!name) return; try { await rpc("thread/name/set", { threadId: X.id, name }); sheet(false); loadList(); } catch (e) { toast("Couldn’t rename: " + e.message); } };
+async function rename(args, id = X.id) {
+  const go = async name => { name = String(name || "").trim(); if (!name) return; try { await rpc("thread/name/set", { threadId: id, name }); sheet(false); loadList(); } catch (e) { toast("Couldn’t rename: " + e.message); } };
   if (args) return go(args);
-  sheet(true, `<div class="grab"></div><h4>Rename chat</h4><input id="xname" value="${esc(title())}"><button class="go" id="xnamego">Rename</button>`);
+  const s = sess(id), current = (s && (s.name || s.preview)) || "New chat";
+  sheet(true, `<div class="grab"></div><h4>Rename chat</h4><input id="xname" value="${esc(current)}"><button class="go" id="xnamego">Rename</button>`);
   $("xnamego").onclick = () => go($("xname").value); $("xname").onkeydown = e => { if (e.key === "Enter") go($("xname").value); }; $("xname").select();
+}
+
+// Long-press a chat in the drawer: rename or delete it (as in the OpenCode tab)
+function chatSheet(id) {
+  const s = sess(id); if (!s) return;
+  sheet(true, `<div class="grab"></div><h4>${esc(s.name || s.preview || "New chat")}</h4><div class="opts"><button data-xact="rename" data-xid="${esc(id)}">Rename</button><button class="danger" data-xact="delete" data-xid="${esc(id)}">Delete</button></div>`);
+}
+async function chatAction(act, id) {
+  const s = sess(id); if (!s) return;
+  if (act === "rename") return rename("", id);
+  if (act === "delete") {
+    if (!confirm(`Delete “${s.name || s.preview || "this chat"}”? This can’t be undone.`)) return;
+    sheet(false);
+    try { await rpc("thread/delete", { threadId: id }); X.sessions = X.sessions.filter(x => x.id !== id); if (id === X.id) newChat(); drawList(); }
+    catch (e) { toast("Couldn’t delete: " + e.message); }
+  }
 }
 
 // ---------- drawing ----------
@@ -382,6 +423,7 @@ function wire() {
   $("xburger").onclick = () => menu();
   $("xshade").onclick = () => { menu(false); sheet(false); };
   $("xnew").onclick = newChat; $("xnewb").onclick = newChat;
+  $("xpower").onclick = power;
   $("xusage").onclick = usageSheet;
   $("xmodel").onclick = modelSheet;
   $("xsearch").oninput = e => { X.search = e.target.value; drawList(); };
@@ -411,8 +453,16 @@ function wire() {
     if (e.key === "Enter" && !e.shiftKey && e.ctrlKey) { e.preventDefault(); send(); }
   };
   $("xmenu").onclick = e => { const b = e.target.closest("[data-slash]"); if (b) { pickSlash(+b.dataset.slash); drawSlash(); } };
-  $("xlist").onclick = e => { const b = e.target.closest(".citem"); if (b) { menu(false); openThread(b.dataset.id); } };
-  $("xsheet").onclick = e => { const b = e.target.closest("[data-m]"); if (b) { X.model = b.dataset.m; store.set("model", X.model); sheet(false); drawComposer(); } };
+  let lp = null, lpFired = false;
+  $("xlist").addEventListener("pointerdown", e => { const b = e.target.closest(".citem"); lpFired = false; if (!b) return; lp = setTimeout(() => { lpFired = true; chatSheet(b.dataset.id); }, 520); });
+  ["pointerup", "pointercancel", "pointerleave"].forEach(n => $("xlist").addEventListener(n, () => clearTimeout(lp)));
+  $("xlist").addEventListener("scroll", () => clearTimeout(lp), { passive: true });
+  $("xlist").addEventListener("contextmenu", e => e.preventDefault());
+  $("xlist").onclick = e => { const b = e.target.closest(".citem"); if (b && !lpFired) { menu(false); openThread(b.dataset.id); } };
+  $("xsheet").onclick = e => {
+    const a = e.target.closest("[data-xact]"); if (a) { chatAction(a.dataset.xact, a.dataset.xid); return; }
+    const b = e.target.closest("[data-m]"); if (b) { X.model = b.dataset.m; store.set("model", X.model); sheet(false); drawComposer(); }
+  };
   $("xmsgs").onclick = e => {
     const t = e.target.closest("[data-t]"); if (t) { const id = t.dataset.t; X.open.has(id) ? X.open.delete(id) : X.open.add(id); drawMsgs(); return; }
     const c = e.target.closest("[data-copy]"); if (c) { const code = c.closest(".code").querySelector("code").textContent; navigator.clipboard.writeText(code).then(() => toast("Copied")).catch(() => {}); }
@@ -439,10 +489,10 @@ function start(s) {
   if (!has || X.started) return;
   X.started = true; X.dir = s.codex_directory || "";
   $("xdir").textContent = X.dir || "Chats on your PC";
-  wire(); drawComposer(); connect();
+  wire(); drawComposer(); drawPower(); connect();
 }
 window.AVSCodex = {
-  start, menu: () => menu(), newChat, usage: usageSheet, title,
+  start, menu: () => menu(), newChat, usage: usageSheet, title, power, up: () => X.up,
   onTitle(fn) { X.onTitle = fn; },
   show() { if (X.started) { connect(); scrollEnd(true); } },
   hide() { menu(false); sheet(false); document.body.classList.remove("typing"); },

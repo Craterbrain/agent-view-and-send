@@ -1,0 +1,21 @@
+<resources>
+    <string name="plait_markup_pen">Pen</string>
+    <string name="plait_markup_highlighter">Highlighter</string>
+    <string name="plait_markup_redact">Redact</string>
+    <string name="plait_markup_text">Text</string>
+    <string name="plait_markup_width">Width</string>
+    <string name="plait_markup_size">Size</string>
+    <string name="plait_markup_pixels">%1$d px</string>
+    <string name="plait_markup_add_text">Add text</string>
+    <string name="plait_markup_add">Add</string>
+    <string name="plait_markup_undo">Undo markup</string>
+    <string name="plait_markup_redo">Redo markup</string>
+    <string name="plait_markup_custom_color">Custom color</string>
+    <string name="plait_markup_hue">Hue</string>
+    <string name="plait_markup_saturation">Saturation</string>
+    <string name="plait_markup_brightness">Brightness</string>
+    <string-array name="plait_markup_colors">
+        <item>White</item><item>Black</item><item>Red</item><item>Green</item>
+        <item>Blue</item><item>Yellow</item><item>Orange</item><item>Pink</item>
+    </string-array>
+</resources>

@@ -1,0 +1,6 @@
+# Built by tools/build-libghostty.sh (or CI); not kept in git
+build/
+.cache/
+lib/
+pc/
+include/

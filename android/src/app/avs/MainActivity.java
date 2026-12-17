@@ -1,371 +1,350 @@
 package app.avs;
 
-import android.app.ActionBar;
 import android.app.Activity;
 import android.app.AlertDialog;
-import android.app.DownloadManager;
 import android.content.ClipData;
 import android.content.ClipboardManager;
-import android.content.Context;
 import android.content.Intent;
-import android.content.pm.PackageManager;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
 import android.os.Bundle;
-import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.OpenableColumns;
-import android.text.SpannableString;
-import android.text.Spanned;
-import android.text.TextUtils;
-import android.text.style.ForegroundColorSpan;
-import android.text.style.RelativeSizeSpan;
-import android.util.TypedValue;
 import android.view.Gravity;
-import android.view.Menu;
-import android.view.MenuItem;
-import android.view.MotionEvent;
 import android.view.View;
-import android.view.ViewGroup;
-import android.webkit.CookieManager;
-import android.webkit.URLUtil;
-import android.webkit.ValueCallback;
-import android.webkit.WebChromeClient;
-import android.webkit.WebResourceError;
-import android.webkit.WebResourceRequest;
-import android.webkit.WebSettings;
-import android.webkit.WebView;
-import android.webkit.WebViewClient;
-import android.widget.Button;
+import android.view.Window;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.PopupMenu;
 import android.widget.TextView;
 import android.widget.Toast;
+
+import org.json.JSONObject;
 
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.net.URLEncoder;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.UUID;
 
-/** AVS: a thin shell around the web app the PC serves. It pairs once (link from `avs pair`), finds the PC at home or through the
- *  relay (a tunnel address that the PC posts to a secret ntfy topic), shows the app in a WebView, and sends shared files to the PC. */
-public class MainActivity extends Activity {
+/**
+ * AVS: View and Send, native. Pairs once (the link from `avs pair`), finds the PC at home or through the relay (a tunnel
+ * address the PC posts to a secret ntfy topic), and has two places, in thumb reach at the bottom: View, what the agent
+ * shows (ViewPane: native image, PDF and text views, web pages and the Markdown reader in a WebView, all kept on the
+ * phone so they still open when the PC is away), and Files, what the agent sent and what this phone sent (FilesPane,
+ * with Install for APKs, system apps included). Files shared to AVS from any app go to the PC's inbox.
+ *
+ * Chats (Claude Code, Codex) live in AVS Code now; this app only views and sends.
+ */
+public class MainActivity extends Activity implements ViewPane.Host, FilesPane.Host {
     private SharedPreferences prefs;
-    private WebView web;
-    private LinearLayout pairView;
-    private TextView status;
+    private Ui u;
     private final Handler ui = new Handler(Looper.getMainLooper());
-    private ValueCallback<Uri[]> chooser;
-    private String base = "";
-    private boolean resolving = false;
-    private TextView barMenu, barTitle, barPos, barUse, barAct;   // the action bar: hamburger, the page's title, its position, an action button
-    private String barText = "AVS", barUrl = "", appVersion = "";
+    private String base = "", appVersion = "", openUrl = "";
+    private boolean resolving;
+    private PageCache cache;
+    private ViewPane viewPane;
+    private FilesPane filesPane;
+    private FrameLayout stage;
+    private LinearLayout pairView, mainView;
+    private TextView title, pos, status, navView, navFiles;
+    private ImageView burger;
+    private View dotView, dotFiles;
+    private String tab = "view", pendingTab = "";
+    private long seenRev = -1;
+    private String seenFiles = null;
     private static final int PICK = 7;
 
     @Override protected void onCreate(Bundle b) {
         super.onCreate(b);
-        try {
-            appVersion = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
-        } catch (PackageManager.NameNotFoundException ignored) {
-            // The title can still be shown if the package record is unavailable.
-        }
+        requestWindowFeature(Window.FEATURE_NO_TITLE);
+        try { appVersion = getPackageManager().getPackageInfo(getPackageName(), 0).versionName; } catch (PackageManager.NameNotFoundException ignored) { }
         prefs = getSharedPreferences("avs", MODE_PRIVATE);
-        LinearLayout root = new LinearLayout(this);
-        root.setOrientation(LinearLayout.VERTICAL);
-        web = new WebView(this);
-        WebSettings s = web.getSettings();
-        s.setJavaScriptEnabled(true);
-        s.setDomStorageEnabled(true);
-        s.setAllowFileAccess(false);
-        web.setLayoutParams(new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
-        web.setWebViewClient(new WebViewClient() {
-            @Override public void onReceivedError(WebView v, WebResourceRequest r, WebResourceError e) {
-                if (r.isForMainFrame()) { base = ""; connect(); }
-            }
-            @Override public boolean shouldOverrideUrlLoading(WebView v, WebResourceRequest r) {
-                String u = r.getUrl().toString();
-                if (!base.isEmpty() && u.startsWith(base)) return false;
-                startActivity(new Intent(Intent.ACTION_VIEW, r.getUrl()));
-                return true;
-            }
-        });
-        web.setWebChromeClient(new WebChromeClient() {
-            @Override public boolean onShowFileChooser(WebView v, ValueCallback<Uri[]> cb, FileChooserParams p) {
-                if (chooser != null) chooser.onReceiveValue(null);
-                chooser = cb;
-                Intent i = new Intent(Intent.ACTION_GET_CONTENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
-                try { startActivityForResult(Intent.createChooser(i, "Send to your agent"), PICK); } catch (Exception e) { chooser = null; return false; }
-                return true;
-            }
-        });
-        web.addJavascriptInterface(new Object() {
-            // Only a file name from the PC's own outbox is accepted, never a web address; the system still asks the person to confirm.
-            @android.webkit.JavascriptInterface public void install(String name) { ui.post(() -> installApk(name)); }
-            // The page tells the bar what it shows: its title and position, whether it has a contents menu, and the address for "Open in browser".
-            @android.webkit.JavascriptInterface public void bar(String title, String pos, boolean nav, String url) { ui.post(() -> setBar(title, pos, nav, url)); }
-            // The buttons at the right of the bar, a comma list: "usage" (calls the page's avsUsage()), "new" (a new chat: avsAction()); "" for none.
-            @android.webkit.JavascriptInterface public void barActions(String kinds) { ui.post(() -> {
-                java.util.List<String> k = java.util.Arrays.asList((kinds == null ? "" : kinds).split(","));
-                barUse.setVisibility(k.contains("usage") ? View.VISIBLE : View.GONE);
-                barAct.setVisibility(k.contains("new") ? View.VISIBLE : View.GONE);
-            }); }
-            @android.webkit.JavascriptInterface public void barAction(String kind) { barActions(kind); }   // pages written for app 1.5
-        }, "AVSApp");
-        web.setDownloadListener((url, ua, cd, mime, len) -> {
-            DownloadManager.Request r = new DownloadManager.Request(Uri.parse(url));
-            r.addRequestHeader("Cookie", CookieManager.getInstance().getCookie(url));
-            r.setMimeType(mime);
-            r.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-            r.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, URLUtil.guessFileName(url, cd, mime));
-            ((DownloadManager) getSystemService(DOWNLOAD_SERVICE)).enqueue(r);
-            Toast.makeText(this, "Downloading…", Toast.LENGTH_SHORT).show();
-        });
-        status = new TextView(this);
-        status.setPadding(40, 24, 40, 24);
-        status.setVisibility(View.GONE);
-        pairView = pairingScreen();
-        root.addView(status);
-        root.addView(pairView);
-        root.addView(web);
-        setContentView(root);
+        u = new Ui(this);
+        cache = new PageCache(this);
+        getWindow().setStatusBarColor(u.bg);
+        getWindow().setNavigationBarColor(u.bg);
+        if (!u.dark) getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        FrameLayout root = new FrameLayout(this);
+        root.setBackgroundColor(u.bg);
         root.setFitsSystemWindows(true);
-        buildBar();
+        pairView = pairingScreen();
+        mainView = mainScreen();
+        root.addView(mainView, new FrameLayout.LayoutParams(-1, -1));
+        root.addView(pairView, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(root);
         handle(getIntent());
     }
 
-    /** The action bar is one row: a hamburger (opens the page's contents), the page's title and position, then the usual three-dot menu.
-     *  Pulling down on the row refreshes the page, the same pull the web app used to take on its own title bar. */
-    private void buildBar() {
-        ActionBar ab = getActionBar();
-        if (ab == null) return;
-        Context c = ab.getThemedContext();
-        TypedValue tv = new TypedValue();
-        c.getTheme().resolveAttribute(android.R.attr.textColorPrimary, tv, true);
-        final int ink = tv.resourceId != 0 ? c.getResources().getColorStateList(tv.resourceId, c.getTheme()).getDefaultColor() : tv.data;
-        final float d = getResources().getDisplayMetrics().density;
-        LinearLayout row = new LinearLayout(c);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        barMenu = new TextView(c);
-        barMenu.setText("\u2630");
-        barMenu.setTextSize(22);
-        barMenu.setTextColor(ink);
-        barMenu.setGravity(Gravity.CENTER);
-        barMenu.setVisibility(View.GONE);
-        barMenu.setLayoutParams(new LinearLayout.LayoutParams((int) (48 * d), ViewGroup.LayoutParams.MATCH_PARENT));
-        barTitle = new TextView(c);
-        barTitle.setTextSize(18);
-        barTitle.setTextColor(ink);
-        barTitle.setText(formattedBarTitle());
-        barTitle.setTypeface(barTitle.getTypeface(), android.graphics.Typeface.BOLD);
-        barTitle.setSingleLine(true);
-        barTitle.setEllipsize(TextUtils.TruncateAt.END);
-        barTitle.setPadding((int) (4 * d), 0, (int) (4 * d), 0);
-        barTitle.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        barPos = new TextView(c);
-        barPos.setTextSize(13);
-        barPos.setTextColor(ink);
-        barPos.setAlpha(0.6f);
-        barPos.setPadding(0, 0, (int) (6 * d), 0);
-        barUse = new TextView(c);
-        barUse.setText("\u25A5");                              // usage: tokens, cost, context and limit notices
-        barUse.setTextSize(20);
-        barUse.setTextColor(ink);
-        barUse.setGravity(Gravity.CENTER);
-        barUse.setVisibility(View.GONE);
-        barUse.setContentDescription("Usage");
-        barUse.setLayoutParams(new LinearLayout.LayoutParams((int) (44 * d), ViewGroup.LayoutParams.MATCH_PARENT));
-        barUse.setOnClickListener(v -> web.evaluateJavascript("window.avsUsage&&avsUsage()", null));
-        barAct = new TextView(c);
-        barAct.setText("\u270E");                              // a pencil: new chat, as in the Claude app
-        barAct.setTextSize(21);
-        barAct.setTextColor(ink);
-        barAct.setGravity(Gravity.CENTER);
-        barAct.setVisibility(View.GONE);
-        barAct.setContentDescription("New chat");
-        barAct.setLayoutParams(new LinearLayout.LayoutParams((int) (48 * d), ViewGroup.LayoutParams.MATCH_PARENT));
-        barAct.setOnClickListener(v -> web.evaluateJavascript("window.avsAction&&avsAction()", null));
-        row.addView(barMenu);
-        row.addView(barTitle);
-        row.addView(barPos);
-        row.addView(barUse);
-        row.addView(barAct);
-        final float[] down = new float[3];                  // x, y, how far it has been pulled
-        row.setOnTouchListener((v, e) -> {
-            switch (e.getActionMasked()) {
-                case MotionEvent.ACTION_DOWN: down[0] = e.getX(); down[1] = e.getY(); down[2] = 0; return true;
-                case MotionEvent.ACTION_MOVE:
-                    down[2] = e.getY() - down[1];
-                    barTitle.setText(down[2] >= 80 * d ? "Release to refresh" : formattedBarTitle());
-                    return true;
-                case MotionEvent.ACTION_UP:
-                    barTitle.setText(formattedBarTitle());
-                    if (down[2] >= 80 * d) web.evaluateJavascript("window.avsRefresh&&avsRefresh()", null);
-                    else if (Math.abs(down[2]) < 12 * d && down[0] < 52 * d && barMenu.getVisibility() == View.VISIBLE)
-                        web.evaluateJavascript("window.avsMenu&&avsMenu()", null);
-                    return true;
-                case MotionEvent.ACTION_CANCEL: barTitle.setText(formattedBarTitle()); return true;
-            }
-            return false;
-        });
-        ab.setDisplayShowTitleEnabled(false);
-        ab.setDisplayShowHomeEnabled(false);
-        ab.setDisplayShowCustomEnabled(true);
-        ab.setCustomView(row, new ActionBar.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    // ---- the main screen: a bar, the stage, View / Files at the bottom -----------------------------------------------------
+    private LinearLayout mainScreen() {
+        LinearLayout box = u.column();
+        LinearLayout bar = u.row();
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.setPadding(u.dp(4), u.dp(4), u.dp(4), u.dp(4));
+        burger = icon(R.drawable.ic_menu, "Contents", v -> viewPane.toggleContents());
+        burger.setVisibility(View.GONE);
+        bar.addView(burger, new LinearLayout.LayoutParams(u.dp(48), u.dp(48)));
+        LinearLayout titles = u.column();
+        titles.setPadding(u.dp(12), 0, 0, 0);
+        title = u.bold(u.text("AVS", 19, u.ink));
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        pos = u.text("", 12.5f, u.mute);
+        pos.setSingleLine(true);
+        titles.addView(title);
+        titles.addView(pos);
+        bar.addView(titles, Ui.weight(1));
+        bar.addView(icon(R.drawable.ic_refresh, "Refresh", v -> refresh(true)), new LinearLayout.LayoutParams(u.dp(48), u.dp(48)));
+        bar.addView(icon(R.drawable.ic_more_vert, "More", this::more), new LinearLayout.LayoutParams(u.dp(48), u.dp(48)));
+        box.addView(bar);
+        status = u.text("", 13, u.ink);
+        status.setBackground(u.round(u.surface2, 12));
+        status.setPadding(u.dp(14), u.dp(8), u.dp(14), u.dp(8));
+        status.setVisibility(View.GONE);
+        status.setOnClickListener(v -> { base = ""; connect(); });
+        box.addView(status, u.margins(-1, -2, 12, 0, 12, 6));
+        stage = new FrameLayout(this);
+        viewPane = new ViewPane(this, u, cache, this);
+        filesPane = new FilesPane(this, u, this);
+        stage.addView(viewPane.root, new FrameLayout.LayoutParams(-1, -1));
+        stage.addView(filesPane.root, new FrameLayout.LayoutParams(-1, -1));
+        box.addView(stage, new LinearLayout.LayoutParams(-1, 0, 1));
+        LinearLayout nav = u.row();
+        nav.setPadding(u.dp(12), u.dp(4), u.dp(12), u.dp(6));
+        FrameLayout v1 = navItem("View", R.drawable.ic_visibility, () -> show("view"));
+        FrameLayout v2 = navItem("Files", R.drawable.ic_folder, () -> show("files"));
+        navView = (TextView) v1.getTag(); dotView = (View) v1.getTag(R.id.dot);
+        navFiles = (TextView) v2.getTag(); dotFiles = (View) v2.getTag(R.id.dot);
+        nav.addView(v1, Ui.weight(1));
+        nav.addView(v2, Ui.weight(1));
+        box.addView(nav);
+        show("view");
+        return box;
     }
 
-    private CharSequence formattedBarTitle() {
-        if (!"AVS".equals(barText) || TextUtils.isEmpty(appVersion)) return barText;
-        String title = barText + "  " + appVersion;
-        SpannableString text = new SpannableString(title);
-        int start = barText.length() + 2;
-        text.setSpan(new RelativeSizeSpan(2f / 3f), start, title.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        text.setSpan(new ForegroundColorSpan((barTitle.getCurrentTextColor() & 0x00ffffff) | 0xb0000000),
-            start, title.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        return text;
+    private ImageView icon(int res, String desc, View.OnClickListener l) {
+        ImageView i = new ImageView(this);
+        i.setImageResource(res);
+        i.setColorFilter(u.ink);
+        i.setContentDescription(desc);
+        i.setScaleType(ImageView.ScaleType.CENTER);
+        i.setBackground(u.round(0, 24));
+        i.setOnClickListener(l);
+        return i;
     }
 
-    private void setBar(String title, String pos, boolean nav, String url) {
-        barText = title == null || title.isEmpty() ? "AVS" : title;
-        barTitle.setText(formattedBarTitle());
-        barPos.setText(pos == null ? "" : pos);
-        barMenu.setVisibility(nav ? View.VISIBLE : View.GONE);
-        barUrl = url == null ? "" : url;
+    /** A bottom bar item: icon over label, a tonal pill when selected, a dot when something new is there. */
+    private FrameLayout navItem(String label, int res, Runnable go) {
+        FrameLayout f = new FrameLayout(this);
+        LinearLayout col = u.column();
+        col.setGravity(Gravity.CENTER_HORIZONTAL);
+        col.setPadding(0, u.dp(6), 0, u.dp(4));
+        ImageView i = new ImageView(this);
+        i.setImageResource(res);
+        i.setColorFilter(u.ink);
+        i.setPadding(u.dp(18), u.dp(4), u.dp(18), u.dp(4));
+        col.addView(i, new LinearLayout.LayoutParams(-2, u.dp(32)));
+        TextView t = u.text(label, 12.5f, u.ink);
+        t.setGravity(Gravity.CENTER);
+        t.setTag(i);
+        col.addView(t);
+        f.addView(col, new FrameLayout.LayoutParams(-1, -2));
+        View dot = new View(this);
+        dot.setBackground(u.round(u.acc, 4));
+        dot.setVisibility(View.GONE);
+        FrameLayout.LayoutParams dp = new FrameLayout.LayoutParams(u.dp(8), u.dp(8), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        dp.topMargin = u.dp(6);
+        dp.leftMargin = u.dp(22);
+        f.addView(dot, dp);
+        f.setTag(t);
+        f.setTag(R.id.dot, dot);
+        f.setOnClickListener(v -> go.run());
+        return f;
     }
 
-    private HttpURLConnection open(String url, String cookie, long from) throws java.io.IOException {
-        HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
-        c.setConnectTimeout(15000); c.setReadTimeout(20000);
-        if (cookie != null) c.setRequestProperty("Cookie", cookie);
-        if (from > 0) c.setRequestProperty("Range", "bytes=" + from + "-");
-        return c;
-    }
-
-    /** Shows progress on the page's Install button for this file; empty text puts the button back. */
-    private void showInstall(String name, String text) {
-        String js = "window.avsInstall&&avsInstall(" + org.json.JSONObject.quote(name) + "," + org.json.JSONObject.quote(text) + ")";
-        ui.post(() -> web.evaluateJavascript(js, null));
-    }
-
-    /** Downloads an .apk from the PC's outbox straight into a package-installer session and lets the system ask to confirm. */
-    private void installApk(String name) {
-        if (base.isEmpty() || name == null || !name.toLowerCase().endsWith(".apk") || name.contains("/")) return;
-        if (!getPackageManager().canRequestPackageInstalls()) {
-            Toast.makeText(this, "Allow AVS to install apps, then tap Install again", Toast.LENGTH_LONG).show();
-            startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName())));
-            return;
+    private void show(String t) {
+        tab = t;
+        boolean v = t.equals("view");
+        viewPane.root.setVisibility(v ? View.VISIBLE : View.GONE);
+        filesPane.root.setVisibility(v ? View.GONE : View.VISIBLE);
+        for (TextView n : new TextView[]{navView, navFiles}) {
+            if (n == null) continue;
+            boolean on = (n == navView) == v;
+            ((ImageView) n.getTag()).setBackground(u.round(on ? u.accSoft : 0, 16));
+            n.setTypeface(on ? android.graphics.Typeface.create("sans-serif-medium", android.graphics.Typeface.NORMAL) : android.graphics.Typeface.DEFAULT);
         }
+        if (v && dotView != null) dotView.setVisibility(View.GONE);
+        if (!v && dotFiles != null) dotFiles.setVisibility(View.GONE);
+        drawBar();
+    }
+
+    private String viewTitle = "", viewPos = "";
+    private boolean viewNav;
+
+    private void drawBar() {
+        if (tab.equals("files")) {
+            title.setText("Files");
+            pos.setText("");
+            burger.setVisibility(View.GONE);
+        } else {
+            title.setText(viewTitle.isEmpty() ? "AVS " + appVersion : viewTitle);
+            pos.setText(viewPos);
+            burger.setVisibility(viewNav ? View.VISIBLE : View.GONE);
+        }
+        pos.setVisibility(pos.getText().length() > 0 ? View.VISIBLE : View.GONE);
+    }
+
+    @Override public void page(String t, String p, boolean nav) {
+        if (t != null) viewTitle = t;
+        viewPos = p == null ? "" : p;
+        viewNav = nav;
+        drawBar();
+    }
+
+    @Override public void offline(boolean saved) {
+        if (saved) say("A saved copy: the PC no longer has this page, or cannot be reached right now.");
+        else if (!base.isEmpty()) say(null);
+    }
+
+    private void more(View anchor) {
+        PopupMenu m = new PopupMenu(this, anchor);
+        if (!openUrl.isEmpty()) m.getMenu().add(0, 3, 0, "Open in browser");
+        m.getMenu().add(0, 1, 1, "Reconnect");
+        m.getMenu().add(0, 2, 2, "Pair again");
+        m.setOnMenuItemClickListener(i -> {
+            if (i.getItemId() == 1) { base = ""; connect(); }
+            if (i.getItemId() == 3) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(openUrl)));
+            if (i.getItemId() == 2) new AlertDialog.Builder(this).setMessage("Forget this PC and pair again?").setPositiveButton("Forget", (d, w) -> {
+                prefs.edit().clear().apply(); base = ""; showMode(); }).setNegativeButton("Cancel", null).show();
+            return true;
+        });
+        m.show();
+    }
+
+    // ---- what the PC has: polled every 2 s while the app is on screen -----------------------------------------------------
+    private final Runnable poll = new Runnable() {
+        @Override public void run() { refresh(false); ui.postDelayed(this, 2000); }
+    };
+
+    private void refresh(boolean force) {
+        if (!paired()) return;
+        if (base.isEmpty()) { if (force) connect(); return; }
         final String b = base;
-        showInstall(name, "Downloading…");
         new Thread(() -> {
-            android.content.pm.PackageInstaller pi = getPackageManager().getPackageInstaller();
-            int id = -1;
+            JSONObject st = null;
             try {
-                String url = b + "/api/files/outbox/" + URLEncoder.encode(name, "UTF-8").replace("+", "%20");
-                String cookie = CookieManager.getInstance().getCookie(url);
-                // The tunnel can drop a long transfer; keep the session open and carry on from the byte we reached with a Range request.
-                HttpURLConnection c = open(url, cookie, 0);
-                if (c.getResponseCode() != 200) throw new java.io.IOException("HTTP " + c.getResponseCode());
-                long total = c.getContentLengthLong(), got = 0;
-                id = pi.createSession(new android.content.pm.PackageInstaller.SessionParams(android.content.pm.PackageInstaller.SessionParams.MODE_FULL_INSTALL));
-                try (android.content.pm.PackageInstaller.Session ses = pi.openSession(id)) {
-                    try (OutputStream out = ses.openWrite("avs.apk", 0, total)) {
-                        byte[] buf = new byte[1 << 16]; int shown = -1, fails = 0;
-                        while (total <= 0 || got < total) {
-                            try {
-                                if (c == null) {
-                                    c = open(url, cookie, got);
-                                    if (c.getResponseCode() != 206) throw new java.io.IOException("HTTP " + c.getResponseCode());
-                                }
-                                InputStream in = c.getInputStream();
-                                int n;
-                                while ((n = in.read(buf)) > 0) {
-                                    out.write(buf, 0, n); got += n; fails = 0;
-                                    int pct = total > 0 ? (int) (got * 100 / total) : -1;
-                                    if (pct != shown) { shown = pct; showInstall(name, pct >= 0 ? "Downloading " + pct + "%" : "Downloading " + (got >> 20) + " MB"); }
-                                }
-                                if (total <= 0 || got >= total) break;
-                                throw new java.io.IOException("connection closed early");
-                            } catch (java.io.IOException e) {
-                                if (c != null) c.disconnect();
-                                c = null;
-                                if (++fails > 20) throw e;
-                                showInstall(name, "Reconnecting… " + (total > 0 ? (int) (got * 100 / total) + "%" : ""));
-                                try { Thread.sleep(Math.min(5000, 500L * fails)); } catch (InterruptedException ie) { throw new java.io.IOException("interrupted"); }
-                            }
-                        }
-                        ses.fsync(out);
-                        showInstall(name, "Installing…");
-                    }
-                    android.app.PendingIntent done = android.app.PendingIntent.getBroadcast(this, id,
-                        new Intent(this, InstallResult.class).setPackage(getPackageName()), android.app.PendingIntent.FLAG_MUTABLE | android.app.PendingIntent.FLAG_UPDATE_CURRENT);
-                    ses.commit(done.getIntentSender());
-                }
-                showInstall(name, "");   // the system installer takes over from here
-            } catch (Exception e) {
-                showInstall(name, "");
-                if (id >= 0) try { pi.abandonSession(id); } catch (Exception ignored) {}
-                ui.post(() -> Toast.makeText(this, "Could not install: " + e.getMessage(), Toast.LENGTH_LONG).show());
-            }
+                HttpURLConnection c = (HttpURLConnection) new URL(b + "/api/state").openConnection();
+                c.setConnectTimeout(5000); c.setReadTimeout(8000);
+                c.setRequestProperty("Cookie", cookie());
+                if (c.getResponseCode() == 200) st = new JSONObject(new String(PageCache.readAll(c.getInputStream()), "UTF-8"));
+            } catch (Exception ignored) { }
+            final JSONObject s = st;
+            ui.post(() -> {
+                if (!b.equals(base)) return;
+                if (s == null) { base = ""; connect(); return; }
+                render(s, b, force);
+            });
         }).start();
     }
 
+    private void render(JSONObject s, String b, boolean force) {
+        JSONObject v = s.optJSONObject("view");
+        if (v != null) {
+            long rev = v.optLong("rev");
+            if (rev != seenRev && seenRev != -1 && !tab.equals("view")) dotView.setVisibility(View.VISIBLE);
+            seenRev = rev;
+            openUrl = v.optString("kind").equals("url") ? v.optString("url") : v.optString("src").isEmpty() ? "" : b + v.optString("src");
+            prefs.edit().putString("lastState", v.toString()).apply();      // what View shows when the PC is away
+            viewPane.show(v, b, token(), force);
+        }
+        String files = String.valueOf(s.optJSONArray("outbox"));
+        if (seenFiles != null && !files.equals(seenFiles) && !tab.equals("files") && s.optJSONArray("outbox") != null && s.optJSONArray("outbox").length() > 0)
+            dotFiles.setVisibility(View.VISIBLE);
+        seenFiles = files;
+        filesPane.update(s.optJSONArray("outbox"), s.optJSONArray("inbox"));
+    }
+
+    /** No PC: View shows the last page from the phone's copy. */
+    private void showSaved() {
+        try {
+            JSONObject v = new JSONObject(prefs.getString("lastState", "{}"));
+            String b = prefs.getString("lastBase", "");
+            if (!b.isEmpty() && v.has("rev") && seenRev == -1) { seenRev = v.optLong("rev"); viewPane.show(v, b, token(), true); }
+        } catch (Exception ignored) { }
+    }
+
+    // ---- FilesPane.Host -----------------------------------------------------------------------------------------------------
+    @Override public String base() { return base; }
+    @Override public String cookie() { return "avs=" + token(); }
+    @Override public void pick() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE).putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        startActivityForResult(i, PICK);
+    }
+    @Override public void refresh() { refresh(false); }
+
+    private String token() { return prefs.getString("token", ""); }
+
+    // ---- lifecycle ---------------------------------------------------------------------------------------------------------
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); setIntent(i); handle(i); }
-    // In the background the app holds no connection to the PC: the page stops polling, the heartbeat stops, and alerts reach the phone through
-    // ListenService (the ntfy stream), which is the only thing left running. Coming back checks the PC at once.
+
+    // In the background the app holds no connection to the PC; alerts reach the phone through ListenService / UnifiedPush.
     @Override protected void onResume() {
         super.onResume();
-        web.onResume(); web.resumeTimers();
         if (paired() && base.isEmpty()) connect();
-        else if (paired() && !base.isEmpty()) { final String b = base; new Thread(() -> { if (!ping(b, 5000)) ui.post(() -> { if (b.equals(base)) { base = ""; connect(); } }); }).start(); }
-        heartbeat();
+        ui.removeCallbacks(poll);
+        ui.post(poll);
     }
 
     @Override protected void onPause() {
-        ui.removeCallbacks(beat);
-        web.pauseTimers(); web.onPause();
+        ui.removeCallbacks(poll);
         super.onPause();
     }
 
-    private boolean paired() { return !prefs.getString("token", "").isEmpty(); }
+    @Override protected void onDestroy() { viewPane.destroy(); super.onDestroy(); }
+
+    private boolean paired() { return !token().isEmpty(); }
 
     private LinearLayout pairingScreen() {
-        LinearLayout l = new LinearLayout(this);
-        l.setOrientation(LinearLayout.VERTICAL);
-        l.setPadding(48, 64, 48, 48);
-        TextView t = new TextView(this);
-        t.setText("Pair with your PC\n\nOn the PC run:  avs pair\nThen copy the avs://pair… link here (or open it on this phone).");
-        t.setTextSize(16);
+        LinearLayout l = u.column();
+        l.setPadding(u.dp(24), u.dp(48), u.dp(24), u.dp(24));
+        l.setBackgroundColor(u.bg);
+        l.addView(u.bold(u.text("Pair with your PC", 26, u.ink)));
+        l.addView(u.text("On the PC run  avs pair  and copy the avs://pair… link here, or open it on this phone.", 15, u.mute), u.margins(-1, -2, 0, 12, 0, 20));
         EditText e = new EditText(this);
-        e.setHint("avs://pair?…"); e.setSingleLine(false);
-        Button paste = new Button(this); paste.setText("Paste from clipboard");
-        paste.setOnClickListener(v -> {
-            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-            ClipData d = cm.getPrimaryClip();
+        e.setHint("avs://pair?…");
+        e.setTextColor(u.ink);
+        e.setHintTextColor(u.mute);
+        e.setMinLines(3);
+        e.setBackground(u.round(u.surface2, 16));
+        e.setPadding(u.dp(14), u.dp(12), u.dp(14), u.dp(12));
+        l.addView(e, u.margins(-1, -2, 0, 0, 0, 12));
+        l.addView(u.button("Paste from clipboard", false, v -> {
+            ClipData d = ((ClipboardManager) getSystemService(CLIPBOARD_SERVICE)).getPrimaryClip();
             if (d != null && d.getItemCount() > 0 && d.getItemAt(0).getText() != null) e.setText(d.getItemAt(0).getText());
-        });
-        Button go = new Button(this); go.setText("Pair");
-        go.setOnClickListener(v -> { if (!pair(e.getText().toString().trim())) Toast.makeText(this, "That is not an AVS pairing link.", Toast.LENGTH_LONG).show(); });
-        l.addView(t); l.addView(e); l.addView(paste); l.addView(go);
+        }), u.margins(-1, u.dp(48), 0, 0, 0, 0));
+        View spacer = new View(this);
+        l.addView(spacer, new LinearLayout.LayoutParams(-1, 0, 1));
+        l.addView(u.button("Pair", true, v -> { if (!pair(e.getText().toString().trim())) Toast.makeText(this, "That is not an AVS pairing link.", Toast.LENGTH_LONG).show(); }),
+            u.margins(-1, u.dp(52), 0, 0, 0, 0));
         return l;
     }
 
-    private String tab = "";
-
     private void handle(Intent i) {
-        if (i == null) return;
-        tab = nz(i.getStringExtra("tab"));
-        if (!tab.isEmpty() && !base.isEmpty()) { web.loadUrl(base + "/?t=" + Uri.encode(prefs.getString("token", "")) + "#" + tab); tab = ""; }
+        if (i == null) { showMode(); return; }
+        String t = i.getStringExtra("tab");
+        if ("files".equals(t) || "view".equals(t)) show(t);
         if (Intent.ACTION_VIEW.equals(i.getAction()) && i.getData() != null) { pair(i.getData().toString()); return; }
         if (Intent.ACTION_SEND.equals(i.getAction()) || Intent.ACTION_SEND_MULTIPLE.equals(i.getAction())) {
             ArrayList<Uri> uris = new ArrayList<>();
-            if (Intent.ACTION_SEND.equals(i.getAction())) { Uri u = i.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class); if (u != null) uris.add(u); }
+            if (Intent.ACTION_SEND.equals(i.getAction())) { Uri x = i.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class); if (x != null) uris.add(x); }
             else { ArrayList<Uri> m = i.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri.class); if (m != null) uris.addAll(m); }
             if (!uris.isEmpty()) share(uris);
         }
@@ -373,11 +352,11 @@ public class MainActivity extends Activity {
     }
 
     private boolean pair(String link) {
-        Uri u;
-        try { u = Uri.parse(link); } catch (Exception e) { return false; }
-        if (!"avs".equals(u.getScheme()) || u.getQueryParameter("token") == null) return false;
-        prefs.edit().putString("token", u.getQueryParameter("token")).putString("lan", nz(u.getQueryParameter("lan")))
-            .putString("topic", nz(u.getQueryParameter("topic"))).putString("ntfy", nz(u.getQueryParameter("ntfy"))).apply();
+        Uri x;
+        try { x = Uri.parse(link); } catch (Exception e) { return false; }
+        if (!"avs".equals(x.getScheme()) || x.getQueryParameter("token") == null) return false;
+        prefs.edit().putString("token", x.getQueryParameter("token")).putString("lan", nz(x.getQueryParameter("lan")))
+            .putString("topic", nz(x.getQueryParameter("topic"))).putString("ntfy", nz(x.getQueryParameter("ntfy"))).apply();
         base = "";
         showMode();
         Toast.makeText(this, "Paired", Toast.LENGTH_SHORT).show();
@@ -388,8 +367,8 @@ public class MainActivity extends Activity {
 
     private void listen() {
         if (!paired()) return;
-        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 9);          // the service starts when this is answered
+        if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 9);   // the service starts when this is answered
             return;
         }
         Push.ensure(this);
@@ -401,15 +380,15 @@ public class MainActivity extends Activity {
         boolean p = paired();
         if (p) listen();
         pairView.setVisibility(p ? View.GONE : View.VISIBLE);
-        web.setVisibility(p ? View.VISIBLE : View.GONE);
-        if (p && base.isEmpty()) connect();
+        mainView.setVisibility(p ? View.VISIBLE : View.GONE);
+        if (p) { showSaved(); if (base.isEmpty()) connect(); }
     }
 
     // ---- finding the PC: the home network first, then the relay address from ntfy -----------------------------------------
     private void connect() {
         if (resolving || !paired()) return;
         resolving = true;
-        say("Looking for your PC…");
+        if (status.getVisibility() != View.VISIBLE) say("Looking for your PC…");
         new Thread(() -> {
             String found = "";
             String lan = prefs.getString("lan", "");
@@ -421,12 +400,16 @@ public class MainActivity extends Activity {
             final String f = found;
             ui.post(() -> {
                 resolving = false;
-                if (f.isEmpty()) { say("Cannot reach your PC. Is it on and is AVS running? Menu → Reconnect."); return; }
+                if (f.isEmpty()) {
+                    say("Cannot reach your PC. View shows the saved copy. Tap to try again.");
+                    showSaved();
+                    return;
+                }
                 base = f;
+                prefs.edit().putString("lastBase", f).apply();
                 Push.syncAsync(this);
                 say(null);
-                web.loadUrl(f + "/?t=" + Uri.encode(prefs.getString("token", "")) + (tab.isEmpty() ? "" : "#" + tab));
-                tab = "";
+                refresh(true);
             });
         }).start();
     }
@@ -436,8 +419,7 @@ public class MainActivity extends Activity {
     private boolean ping(String url, int ms) {
         try {
             HttpURLConnection c = (HttpURLConnection) new URL(url + "/api/ping").openConnection();
-            c.setConnectTimeout(ms); c.setReadTimeout(ms);
-            try (InputStream in = c.getInputStream()) { return new String(in.readAllBytes()).contains("\"avs\""); }
+            return app.avs.shared.PairedPing.check(c, prefs.getString("token", ""), ms);
         } catch (Exception e) { return false; }
     }
 
@@ -449,7 +431,7 @@ public class MainActivity extends Activity {
             c.setConnectTimeout(8000); c.setReadTimeout(8000);
             String last = "";
             try (InputStream in = c.getInputStream()) {
-                for (String line : new String(in.readAllBytes()).split("\n")) {
+                for (String line : new String(PageCache.readAll(in)).split("\n")) {
                     java.util.regex.Matcher m = java.util.regex.Pattern.compile("\"message\":\"(https://[a-z0-9-]+\\.trycloudflare\\.com)\"").matcher(line);
                     if (m.find()) last = m.group(1);
                 }
@@ -458,37 +440,28 @@ public class MainActivity extends Activity {
         } catch (Exception e) { return ""; }
     }
 
-    /** Every 20 s while the app is on screen (not in the background): if the PC stopped answering (the relay address changed, the Wi-Fi changed), find it again. */
-    private final Runnable beat = new Runnable() {
-        @Override public void run() {
-            if (paired() && !base.isEmpty() && !resolving) {
-                final String b = base;
-                new Thread(() -> { if (!ping(b, 5000)) ui.post(() -> { if (b.equals(base)) { base = ""; connect(); } }); }).start();
-            }
-            heartbeat();
-        }
-    };
-
-    private void heartbeat() { ui.removeCallbacks(beat); ui.postDelayed(beat, 20000); }
-
-    // ---- sending files shared from other apps ------------------------------------------------------------------------------
+    // ---- sending files (picked here, or shared from other apps) ------------------------------------------------------------
     private void share(List<Uri> uris) {
         if (!paired()) { Toast.makeText(this, "Pair with your PC first, then share again.", Toast.LENGTH_LONG).show(); return; }
-        Toast.makeText(this, "Sending " + uris.size() + " file(s)…", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, uris.size() == 1 ? "Sending 1 file…" : "Sending " + uris.size() + " files…", Toast.LENGTH_SHORT).show();
         new Thread(() -> {
             String msg;
             try {
                 String where = base;
                 if (where.isEmpty()) {
                     String lan = prefs.getString("lan", "");
-                    where = (!lan.isEmpty() && ping(lan, 1500)) ? lan : latestRelay();
+                    if (!lan.isEmpty() && ping(lan, 1500)) where = lan;
+                    else {
+                        String relay = latestRelay();
+                        if (!relay.isEmpty() && ping(relay, 8000)) where = relay;
+                    }
                 }
-                if (where.isEmpty()) throw new Exception("PC not reachable");
+                if (where.isEmpty()) throw new Exception("the PC is not reachable");
                 upload(where, uris);
                 msg = "Sent to your PC";
             } catch (Exception e) { msg = "Not sent: " + e.getMessage(); }
             final String m = msg;
-            ui.post(() -> Toast.makeText(this, m, Toast.LENGTH_LONG).show());
+            ui.post(() -> { Toast.makeText(this, m, Toast.LENGTH_LONG).show(); refresh(false); });
         }).start();
     }
 
@@ -497,52 +470,38 @@ public class MainActivity extends Activity {
         HttpURLConnection c = (HttpURLConnection) new URL(where + "/api/upload").openConnection();
         c.setDoOutput(true); c.setRequestMethod("POST"); c.setChunkedStreamingMode(1 << 16);
         c.setConnectTimeout(10000); c.setReadTimeout(120000);
-        c.setRequestProperty("Cookie", "avs=" + prefs.getString("token", ""));
+        c.setRequestProperty("Cookie", cookie());
         c.setRequestProperty("Content-Type", "multipart/form-data; boundary=" + bd);
         try (OutputStream out = c.getOutputStream()) {
-            for (Uri u : uris) {
+            for (Uri x : uris) {
                 String name = "file";
-                try (Cursor q = getContentResolver().query(u, null, null, null, null)) {
+                try (Cursor q = getContentResolver().query(x, null, null, null, null)) {
                     if (q != null && q.moveToFirst()) { int i = q.getColumnIndex(OpenableColumns.DISPLAY_NAME); if (i >= 0) name = q.getString(i); }
                 }
-                String type = getContentResolver().getType(u);
+                String type = getContentResolver().getType(x);
                 out.write(("--" + bd + "\r\nContent-Disposition: form-data; name=\"files\"; filename=\"" + name.replace("\"", "_") + "\"\r\nContent-Type: "
                     + (type == null ? "application/octet-stream" : type) + "\r\n\r\n").getBytes());
-                try (InputStream in = getContentResolver().openInputStream(u)) { in.transferTo(out); }
+                try (InputStream in = getContentResolver().openInputStream(x)) { in.transferTo(out); }
                 out.write("\r\n".getBytes());
             }
             out.write(("--" + bd + "--\r\n").getBytes());
         }
-        if (c.getResponseCode() != 200) throw new Exception("PC said " + c.getResponseCode());
+        if (c.getResponseCode() != 200) throw new Exception("the PC said " + c.getResponseCode());
     }
 
-    // ---- the web app asks for files; menu ------------------------------------------------------------------------------------
     @Override protected void onActivityResult(int req, int res, Intent d) {
-        if (req != PICK || chooser == null) return;
-        Uri[] r = null;
-        if (res == RESULT_OK && d != null) {
-            if (d.getClipData() != null) { r = new Uri[d.getClipData().getItemCount()]; for (int i = 0; i < r.length; i++) r[i] = d.getClipData().getItemAt(i).getUri(); }
-            else if (d.getData() != null) r = new Uri[]{d.getData()};
-        }
-        chooser.onReceiveValue(r);
-        chooser = null;
+        if (req != PICK || res != RESULT_OK || d == null) return;
+        List<Uri> r = new ArrayList<>();
+        if (d.getClipData() != null) for (int i = 0; i < d.getClipData().getItemCount(); i++) r.add(d.getClipData().getItemAt(i).getUri());
+        else if (d.getData() != null) r.add(d.getData());
+        if (!r.isEmpty()) share(r);
     }
 
-    @Override public boolean onCreateOptionsMenu(Menu m) { m.add(0, 1, 0, "Reconnect"); m.add(0, 2, 1, "Pair again"); m.add(0, 3, 2, "Open in browser"); return true; }
-    @Override public boolean onPrepareOptionsMenu(Menu m) { m.findItem(3).setVisible(!barUrl.isEmpty()); return true; }
-    @Override public boolean onOptionsItemSelected(MenuItem i) {
-        if (i.getItemId() == 1) { base = ""; connect(); }
-        if (i.getItemId() == 3 && !barUrl.isEmpty()) startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(barUrl)));
-        if (i.getItemId() == 2) new AlertDialog.Builder(this).setMessage("Forget this PC and pair again?").setPositiveButton("Forget", (d, w) -> {
-            prefs.edit().clear().apply(); base = ""; web.loadUrl("about:blank"); setBar("AVS", "", false, ""); showMode(); }).setNegativeButton("Cancel", null).show();
-        return true;
-    }
-    /** Back closes what the page has open first (the chat drawer, a sheet), then goes back in the page, then leaves the app. */
+    /** Back: inside the page first, then from Files to View, then out of the app. */
     @Override public void onBackPressed() {
-        if (web.getVisibility() != View.VISIBLE) { moveTaskToBack(true); return; }
-        web.evaluateJavascript("!!(window.avsBack&&avsBack())", r -> {
-            if ("true".equals(r)) return;
-            if (web.canGoBack()) web.goBack(); else moveTaskToBack(true);
-        });
+        if (pairView.getVisibility() == View.VISIBLE) { moveTaskToBack(true); return; }
+        if (tab.equals("view") && viewPane.back()) return;
+        if (tab.equals("files")) { show("view"); return; }
+        moveTaskToBack(true);
     }
 }

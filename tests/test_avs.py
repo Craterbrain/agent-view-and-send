@@ -25,10 +25,11 @@ def authed(env):
 def test_needs_token(env):
     cfg, root, c = env
     assert c.get("/").status_code == 401
-    assert c.get("/api/ping").json() == {"avs": 1}
+    assert c.get("/api/ping").status_code == 401
     r = c.get("/?t=" + cfg["token"], follow_redirects=False)
     assert r.status_code == 303 and "avs=" in r.headers["set-cookie"]
     assert c.get("/").status_code == 200
+    assert c.get("/api/ping").json() == {"avs": 1}
 
 
 def test_wrong_network_blocked(env):
@@ -533,7 +534,7 @@ def test_tunnel_only_closes_the_home_network_and_drops_the_lan_address(env):
     other = TestClient(server.make_app(closed), client=("192.168.1.20", 1))
     other.cookies.set("avs", cfg["token"])
     assert other.get("/api/ping").status_code == 403                                    # a phone with the old home address gets nothing
-    assert TestClient(server.make_app(closed), client=("127.0.0.1", 1)).get("/api/ping").status_code == 200
+    assert TestClient(server.make_app(closed), client=("127.0.0.1", 1)).get("/api/ping", headers={"Cookie": "avs=" + closed["token"]}).status_code == 200
 
 
 def test_passthrough_to_local_page(env):
@@ -669,17 +670,30 @@ def test_codex_tab_and_socket(env, tmp_path, monkeypatch):
     assert 'id="codex"' in html and "/static/codex.js" in html
     with c:                                                       # one event loop for both sockets, like the real server
         with c.websocket_connect("/codex-ws") as ws:           # `with c`: one event loop for both sockets, like the real server
+            assert ws.receive_json() == {"method": "avs/status", "params": {"running": False}}   # the power button learns the state on connect
             ws.send_json({"id": 1, "method": "fs/readFile", "params": {}})           # only the chat methods are reachable
             assert "not available" in ws.receive_json()["error"]["message"]
             ws.send_json({"id": 2, "method": "thread/start", "params": {}})
-            got = [ws.receive_json() for _ in range(3)]                              # question, rate limits, then the reply (noise is dropped)
-            assert got[0] == {"ask": 100, "method": "item/tool/requestUserInput", "params": {"questions": []}}
-            assert {"id": 2, "result": {"thread": {"id": "t1"}, "cwd": str(tmp_path)}} in got[1:]   # new chats start in codex_directory
-            assert any(g.get("method") == "account/rateLimits/updated" for g in got[1:])   # new chats start in codex_directory
+            got = [ws.receive_json() for _ in range(4)]                              # started, question, rate limits, then the reply (noise is dropped)
+            assert {"method": "avs/started", "params": {}} in got                    # starting Codex to serve the call tells every phone
+            assert {"ask": 100, "method": "item/tool/requestUserInput", "params": {"questions": []}} in got
+            assert {"id": 2, "result": {"thread": {"id": "t1"}, "cwd": str(tmp_path)}} in got   # new chats start in codex_directory
+            assert any(g.get("method") == "account/rateLimits/updated" for g in got)
         with c.websocket_connect("/codex-ws") as ws:                               # an unanswered question is replayed to the next phone
+            assert ws.receive_json() == {"method": "avs/status", "params": {"running": True}}   # Codex is still up from the call above
             assert ws.receive_json()["ask"] == 100
             ws.send_json({"answer": 100, "result": {"answers": {}}})
             assert ws.receive_json()["method"] == "serverRequest/resolved"
+            ws.send_json({"id": 3, "method": "thread/delete", "params": {"threadId": "t1"}})   # the drawer's Delete reaches Codex
+            assert ws.receive_json() == {"id": 3, "result": {"ok": "thread/delete"}}
+        with c.websocket_connect("/codex-ws") as ws:                               # the power button stops and starts codex app-server
+            assert ws.receive_json()["params"]["running"] is True
+            ws.send_json({"id": 9, "control": "stop"})
+            msgs = [ws.receive_json() for _ in range(2)]
+            assert {"method": "avs/stopped", "params": {}} in msgs and {"id": 9, "result": {"running": False}} in msgs
+            ws.send_json({"id": 10, "control": "start"})
+            msgs = [ws.receive_json() for _ in range(2)]
+            assert {"method": "avs/started", "params": {}} in msgs and {"id": 10, "result": {"running": True}} in msgs
     assert '"id": 101, "result": {"decision": "acceptForSession"}' in (tmp_path / "codex.log").read_text()   # approvals never reach the phone
 
 
@@ -688,3 +702,249 @@ def test_codex_socket_needs_cookie(env):
     with pytest.raises(Exception):
         with c.websocket_connect("/codex-ws"):
             pass
+
+
+def test_claude_code_transcript_items_and_deltas(tmp_path, monkeypatch):
+    """AVS Code reads Claude Code's transcripts: displayable items keyed by line, and only the lines after the phone's copy."""
+    import json
+    from avs import claudecode
+    monkeypatch.setattr(claudecode, "PROJECTS", tmp_path)
+    sid = "12345678-1234-1234-1234-123456789abc"
+    (tmp_path / "-proj").mkdir()
+    f = tmp_path / "-proj" / f"{sid}.jsonl"
+    lines = [
+        {"type": "user", "cwd": "/proj", "message": {"role": "user", "content": "Fix the bug"}},
+        {"type": "api-request-blob", "text": "x" * 5000},                                               # noise: never shown
+        {"type": "assistant", "message": {"content": [{"type": "thinking", "thinking": ""},
+                                                      {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "ls"}}]}},
+        {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "content": "a\nb", "is_error": False}]}},
+        {"type": "assistant", "isSidechain": True, "message": {"content": [{"type": "text", "text": "subagent"}]}},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Done."}]}},
+        {"type": "custom-title", "customTitle": "Bug fix"},
+    ]
+    f.write_text("".join(json.dumps(x) + "\n" for x in lines))
+    t = claudecode.Transcripts()
+    r = t.items(sid, 0)
+    assert r["last"] == 7
+    assert [(i["line"], i["kind"]) for i in r["items"]] == [(0, "user"), (2, "tool"), (3, "result"), (5, "text")]
+    r = t.items(sid, 7)
+    assert r["items"] == [] and r["last"] == 7 and r["file"]               # nothing new: the phone's copy is complete
+    with f.open("a") as w:                                                    # a new reply, and half a line still being written
+        w.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "More."}]}}) + "\n" + '{"type": "us')
+    r = t.items(sid, 7)
+    assert r["last"] == 8 and [i["text"] for i in r["items"]] == ["More."]
+    assert [i["line"] for i in t.items(sid, 0)["items"]] == [0, 2, 3, 5, 7]   # an earlier start still works
+    s = t.sessions()
+    assert s[0]["id"] == sid and s[0]["title"] == "Bug fix" and s[0]["cwd"] == "/proj"
+    assert claudecode.transcript("../etc/passwd") is None
+    # replaced by a different file (A, B -> C, D, E): renumbered from the top and flagged, never spliced onto the old copy
+    tmp = tmp_path / "-proj" / "new.tmp"
+    tmp.write_text("".join(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": x}]}}) + "\n" for x in "CDE"))
+    tmp.replace(f)
+    r = t.items(sid, 2)
+    assert r.get("replaced") and r["last"] == 3 and [i["text"] for i in r["items"]] == ["E"]
+    assert [i["text"] for i in t.items(sid, 0)["items"]] == ["C", "D", "E"]
+
+
+def test_claude_code_routes_need_cookie(env):
+    cfg, root, c = env
+    assert c.get("/api/cc/sessions").status_code == 401
+
+
+def test_delete_chat_moves_the_transcript(tmp_path, monkeypatch):
+    from pathlib import Path
+    """A long press deletes a chat: the transcript moves to deleted-chats (it can come back); one in use is refused."""
+    import os
+    import time
+    from avs import claudecode
+    projects = tmp_path / "projects" / "-home-x"
+    projects.mkdir(parents=True)
+    old, busy = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+    for sid in (old, busy):
+        (projects / f"{sid}.jsonl").write_text('{"type":"user","message":{"content":"hi"}}\n')
+    (projects / old).mkdir()                              # its subagents folder goes too
+    os.utime(projects / f"{old}.jsonl", (time.time() - 3600, time.time() - 3600))
+    monkeypatch.setattr(claudecode, "PROJECTS", tmp_path / "projects")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(core, "CONFIG", tmp_path / "cfg.json")
+    cfg = core.load_config()
+    cfg["root"] = str(tmp_path / "AVS")
+    c = TestClient(server.make_app(cfg), client=("127.0.0.1", 5000)); c.cookies.set("avs", cfg["token"])
+    assert c.post("/api/cc/delete", json={"sid": busy}).status_code == 409
+    assert c.post("/api/cc/delete", json={"sid": old}).json() == {"ok": True}
+    gone = tmp_path / ".local/share/avs/deleted-chats/-home-x"
+    assert (gone / f"{old}.jsonl").exists() and (gone / old).is_dir() and not (projects / f"{old}.jsonl").exists()
+    assert c.post("/api/cc/delete", json={"sid": old}).status_code == 404
+
+
+def test_running_processes_lists_and_stops_only_descendants():
+    """Only Claude's commands (shells from its snapshot) and what they start are listed and counted, shown as the command
+    itself; a helper it keeps (an MCP server) is not. Stop works only under that chat."""
+    import os
+    import subprocess
+    import sys
+    import time
+    from avs import procs
+    wrapped = ("subprocess.Popen(['bash', '-c', \"source /none/shell-snapshots/s.sh 2>/dev/null || true && eval 'sleep 30' && pwd -P >| /dev/null\"]); "
+               "subprocess.Popen(['sleep', '31'])")                    # the second: a helper, not a command
+    parent = subprocess.Popen([sys.executable, "-c", "import subprocess, time; " + wrapped + "; time.sleep(30)"])
+    try:
+        time.sleep(0.6)
+        ps = procs.listing(parent.pid)
+        top = [p for p in ps if p["depth"] == 1]
+        assert [p["command"] for p in top] == ["sleep 30"], ps
+        assert not any("sleep 31" in p["command"] for p in ps)
+        assert not procs.stop(parent.pid, os.getpid())          # not under that chat: refused
+        assert procs.stop(parent.pid, top[0]["pid"])
+        time.sleep(0.3)
+        assert not procs.listing(parent.pid)
+    finally:
+        for p in procs.descendants(parent.pid):
+            try:
+                os.kill(p[0], 9)
+            except OSError:
+                pass
+        parent.kill()
+
+
+def test_code_inbox_keeps_what_kept_chats_use(tmp_path, monkeypatch):
+    """AVS Code's inbox: a file a kept chat refers to stays however old; an old one no kept chat uses goes; new ones stay."""
+    import os
+    import time
+    from avs import claudecode, codeinbox
+    projects = tmp_path / "projects" / "-x"
+    projects.mkdir(parents=True)
+    root = tmp_path / "AVS"
+    box = codeinbox.folder(root)
+    old = time.time() - 30 * 86400
+    for name in ("used.png", "unused.png", "used (2).png"):
+        (box / name).write_bytes(b"x")
+        os.utime(box / name, (old, old))
+    (box / "new.png").write_bytes(b"x")
+    (projects / "11111111-1111-1111-1111-111111111111.jsonl").write_text(
+        '{"type":"user","message":{"content":"look at ' + str(box / "used.png") + ' and ' + str(box / "used (2).png") + '"}}\n')
+    monkeypatch.setattr(claudecode, "PROJECTS", tmp_path / "projects")
+    assert codeinbox.clean(root) == ["unused.png"]
+    assert sorted(f.name for f in box.iterdir()) == ["new.png", "used (2).png", "used.png"]
+
+
+def test_code_upload_and_file_serve_only_its_inbox(env):
+    """AVS Code uploads land in its own inbox, and /api/cc/file serves files from there only."""
+    cfg, root, c = env
+    c.cookies.set("avs", cfg["token"])
+    r = c.post("/api/cc/upload", files={"files": ("shot (2).png", b"\x89PNG data", "image/png")}).json()
+    path = r["paths"][0]
+    assert "/code-inbox/" in path and path.endswith("shot (2).png")
+    assert c.get("/api/cc/file", params={"path": path}).content == b"\x89PNG data"
+    (root / "secret.txt").write_text("no")
+    assert c.get("/api/cc/file", params={"path": str(root / "secret.txt")}).status_code == 404
+    assert c.get("/api/cc/file", params={"path": path.replace("shot (2).png", "../secret.txt")}).status_code == 404
+
+
+def test_claude_open_reuses_process_and_restarts_without_sending(env, tmp_path, monkeypatch):
+    import json
+    from avs import claudecode, inject, procs
+    cfg, _, client = env
+    cfg["terminal"] = {"restore": False}
+    sid = "12345678-1234-1234-1234-123456789abc"
+    monkeypatch.setattr(claudecode, "PROJECTS", tmp_path)
+    monkeypatch.setattr(claudecode, "COMMANDS_FILE", tmp_path / "commands.json")
+    monkeypatch.setattr(inject, "background_id", lambda *_: None)
+    monkeypatch.setattr(procs, "claude_pid", lambda *_: None)
+    (tmp_path / "proj").mkdir()
+    (tmp_path / "proj" / f"{sid}.jsonl").write_text(json.dumps(
+        {"type": "user", "cwd": str(tmp_path), "message": {"role": "user", "content": "History"}}) + "\n")
+    fake = tmp_path / "claude"
+    fake.write_text("""#!/usr/bin/env python3
+import json, os, sys
+assert not sys.stdin.isatty() and os.environ['AVS_CODE'] == '1'
+assert sys.argv[sys.argv.index('--resume')+1] == '12345678-1234-1234-1234-123456789abc'
+for line in sys.stdin:
+    m = json.loads(line)
+    with open("events", "a") as log:
+        print(os.getpid(), m["type"], file=log)
+    if m["type"] == "control_request":
+        print(json.dumps({"type":"control_response","response":{"request_id":m["request_id"],"response":{}}}),flush=True)
+""")
+    fake.chmod(0o755)
+    cfg["claude"] = str(fake)
+    url = "/api/cc/control"
+    def action(name):
+        return client.post(url, json={"sid": sid, "action": name, "mode": "default"})
+    with client:
+        assert action("start").status_code == 401
+        authed(env)
+        assert action("start").json()["running"]
+        assert action("start").json()["running"]
+        assert action("restart").json()["running"]
+        events = (tmp_path / "events").read_text().splitlines()
+        assert len(events) == 2 and events[0] != events[1]
+        assert all(e.endswith(" control_request") for e in events)
+        assert client.post("/api/cc/send", json={"sid": sid, "text": "test"}).json()["busy"]
+        assert action("restart").status_code == 409
+        assert not action("stop").json()["running"]
+        monkeypatch.setattr(inject, "background_id", lambda *_: "other")
+        assert action("start").json()["external"]
+        assert len((tmp_path / "events").read_text().splitlines()) == 3
+
+
+def test_claude_simultaneous_open_and_send(tmp_path, monkeypatch):
+    import asyncio
+    from avs import claudecode
+    async def check():
+        h = claudecode.Hub("unused")
+        c = await h.chat(None, str(tmp_path))
+        events = []
+        async def launch():
+            events.append("start")
+            await asyncio.sleep(0.01)
+            c.proc = type("Proc", (), {"returncode": None})()
+        async def write(message):
+            events.append(message["type"])
+        monkeypatch.setattr(c, "_start", launch)
+        monkeypatch.setattr(c, "write", write)
+        await asyncio.gather(c.ensure(), c.ensure(), c.send("hello"))
+        assert events == ["start", "user"]
+        c.proc = None
+        await h.close()
+    asyncio.run(check())
+
+
+def test_claude_socket_reports_completion_and_reconnect(env, monkeypatch, tmp_path):
+    from starlette.websockets import WebSocketDisconnect
+    from avs import claudecode
+    cfg, _, client = env
+    cfg.update(claude="/bin/true", terminal={"restore": False}, relay=False)
+    monkeypatch.setattr(claudecode, "PROJECTS", tmp_path)
+
+    async def start(chat):
+        chat.proc = type("Proc", (), {"returncode": None})()
+
+    async def write(chat, message):
+        if message["message"]["content"] == "fail":
+            raise BrokenPipeError()
+        await chat._message({"type": "result", "usage": {}})
+
+    async def stop(chat):
+        chat.proc = None
+
+    monkeypatch.setattr(claudecode.Chat, "_start", start)
+    monkeypatch.setattr(claudecode.Chat, "write", write)
+    monkeypatch.setattr(claudecode.Chat, "_stop", stop)
+    with client:
+        with pytest.raises(WebSocketDisconnect), client.websocket_connect("/cc-ws"):
+            pass
+        authed(env)
+        with client.websocket_connect("/cc-ws") as ws:
+            assert ws.receive_json()["t"] == "hello"
+            response = client.post("/api/cc/send", json={"cwd": str(tmp_path), "text": "hello"})
+            sid = response.json()["sid"]
+            assert not ws.receive_json()["busy"]  # process start
+            assert ws.receive_json()["busy"]
+            final = ws.receive_json()
+            assert final["t"] == "result" and not final["busy"] and final["running"]
+            assert client.post("/api/cc/send", json={"sid": sid, "text": "fail"}).is_error
+            assert ws.receive_json()["busy"]
+            assert not ws.receive_json()["busy"]
+        with client.websocket_connect("/cc-ws") as ws:
+            assert not ws.receive_json()["chats"][0]["busy"]

@@ -6,6 +6,7 @@ Everything is plain files under the AVS folder (default ~/AVS), so the agent-sid
   view/    pages the agent shows in the View tab
   state.json  what the View tab shows right now
 """
+import contextlib
 import ipaddress
 import json
 import os
@@ -26,6 +27,7 @@ DEFAULTS = {
     # Who may connect directly: this machine and the home network. Tunnel traffic arrives from this machine, so the access token is the guard.
     "allow": ["127.0.0.0/8", "::1/128", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "fe80::/10", "fd00::/8"],
     "tunnel_only": False,            # True = never answer on the home network (plain http there): serve this PC only, and the phone uses the https tunnel everywhere. Needs "relay"; re-pair after changing it
+    "tls_port": 8788,                # encrypted home-network port for AVS Code (its own key, pinned by the pairing link); 0 = off. Re-pair after changing it
     "max_upload_mb": 2048,
     "outbox_keep_days": 0,           # 0 = never delete anything; N = the server removes outbox files older than N days (also `avs clean`)
     "view_keep_hours": 2,            # pages built from Markdown are scrapped this long after their last use (shown, rebuilt or opened); 0 = keep. Rebuilt from the .md on the next `avs show`
@@ -35,6 +37,19 @@ DEFAULTS = {
     "codex_directory": "",           # project directory for new Codex chats; empty = the home folder
 }
 BOXES = ("outbox", "inbox")
+
+
+@contextlib.contextmanager
+def restart_lock(*, exclusive=False):
+    """Allow concurrent work submissions except during the final restart check and service handoff."""
+    import fcntl
+    with (CONFIG.parent / "restart.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            yield False
+        else:
+            yield True
 
 
 def load_config(create: bool = True) -> dict:
@@ -203,6 +218,33 @@ def lan_address() -> str:
         s.close()
 
 
+def tls_files(cfg: dict) -> tuple[Path, Path]:
+    """This PC's own TLS certificate and key for the home network (made once, self-signed, ten years). The phone does
+    not trust it by any authority: the pairing link carries its key's fingerprint, and the phone accepts that key only."""
+    import subprocess
+    d = CONFIG.parent / "tls"
+    cert, key = d / "cert.pem", d / "key.pem"
+    if not (cert.exists() and key.exists()):
+        d.mkdir(parents=True, exist_ok=True)
+        os.chmod(d, 0o700)
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes",
+                        "-keyout", str(key), "-out", str(cert), "-days", "3650", "-subj", "/CN=AVS"],
+                       check=True, capture_output=True)
+        os.chmod(key, 0o600)
+    return cert, key
+
+
+def tls_fingerprint(cfg: dict) -> str:
+    """SHA-256 of the certificate's public key (SPKI, DER), base64url without padding: what the phone pins."""
+    import base64
+    import hashlib
+    import subprocess
+    cert, _ = tls_files(cfg)
+    pub = subprocess.run(["openssl", "x509", "-in", str(cert), "-pubkey", "-noout"], check=True, capture_output=True).stdout
+    der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "DER"], input=pub, check=True, capture_output=True).stdout
+    return base64.urlsafe_b64encode(hashlib.sha256(der).digest()).decode().rstrip("=")
+
+
 def pairing_link(cfg: dict) -> str:
     """What the QR code holds. The Android app reads it once and keeps it."""
     from urllib.parse import urlencode
@@ -211,6 +253,10 @@ def pairing_link(cfg: dict) -> str:
     q = {"token": cfg["token"]}
     if not cfg.get("tunnel_only"):                    # tunnel only: no home-network address, so the phone never tries plain http
         q["lan"] = f"http://{cfg['lan_host'] or lan_address()}:{cfg['port']}"
+        if cfg.get("tls_port"):                       # AVS Code uses this one (pinned), never the plain one
+            q["lans"] = f"https://{cfg['lan_host'] or lan_address()}:{cfg['tls_port']}"
+    if cfg.get("tls_port") or cfg["relay"]:
+        q["fp"] = tls_fingerprint(cfg)  # also authenticate sudo when pairing in tunnel-only mode
     if cfg["relay"]:
         q.update(topic=cfg["topic"], ntfy=cfg["ntfy"])
     return "avs://pair?" + urlencode(q)

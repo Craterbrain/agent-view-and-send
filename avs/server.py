@@ -1,4 +1,4 @@
-"""The AVS web app (FastAPI). It is reached over the VPN; it never serves the home LAN or the internet (see core.allowed).
+"""The AVS web app (FastAPI). Both listeners require pairing, including traffic forwarded from the tunnel.
 
   /                 the app (View, Files)                    needs the access link once (sets a cookie)
   /api/state        what is on screen + both file lists
@@ -6,8 +6,6 @@
   /v/<token>/...    the pages the agent shows. The token is in the path because the page is sandboxed in an iframe
                     (no cookies, no way to call the API) and its own relative links must keep working.
 """
-import hmac
-import json
 import mimetypes
 import re
 import time
@@ -16,7 +14,7 @@ from pathlib import Path
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile, WebSocket
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, Response, StreamingResponse
 
-from . import codex, core, view
+from . import access, claude, codehost, codex, core, events, view
 
 CORS = {"Access-Control-Allow-Origin": "*"}
 
@@ -51,25 +49,26 @@ def make_app(cfg: dict | None = None) -> FastAPI:
     token = cfg["token"]
 
     def ok(given: str | None) -> bool:
-        return bool(given) and hmac.compare_digest(given, token)
+        return access.matches(given, token)
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
-        ip = request.client.host if request.client else ""
-        if not core.allowed(ip, cfg):
-            return Response("Not reachable from here. Pair the AVS app first.", status_code=403)
-        path = request.url.path
-        if path.startswith(("/v/", "/p/")):                                  # the token is the second path part
-            if not ok(path.split("/")[2] if path.count("/") >= 2 else ""):
-                return Response("Forbidden", status_code=403)
-        elif path not in ("/manifest.webmanifest", "/api/ping") and not path.startswith("/static/"):
-            if ok(request.query_params.get("t")):                   # the access link: remember it, then drop it from the address
-                r = RedirectResponse(path, status_code=303)
-                r.set_cookie(COOKIE, token, max_age=60 * 60 * 24 * 365, httponly=True, samesite="lax")
-                return r
-            if not ok(request.cookies.get(COOKIE)):
-                return Response("Open the access link from the agent (avs link).", status_code=401)
-        resp = await call_next(request)
+        path = request.scope["path"]
+        status = access.authorize(request, cfg)
+        if status == 303:
+            r = RedirectResponse("/", status_code=303)
+            r.set_cookie(COOKIE, token, max_age=60 * 60 * 24 * 365, httponly=True, samesite="lax")
+            return r
+        if status:
+            return Response(status_code=status)
+        if request.method == "POST" and path in {"/api/cc/send", "/api/cc/tui", "/api/cc/control",
+                                                "/api/term/new", "/api/term/shared", "/api/claude/ask"}:
+            with core.restart_lock() as acquired:
+                if not acquired:
+                    return Response("AVS is restarting. Try again after reconnecting.", status_code=503)
+                resp = await call_next(request)
+        else:
+            resp = await call_next(request)
         resp.headers["Cache-Control"] = "no-store"
         resp.headers["X-Content-Type-Options"] = "nosniff"
         return resp
@@ -79,7 +78,9 @@ def make_app(cfg: dict | None = None) -> FastAPI:
         return HTMLResponse((STATIC / "index.html").read_text())
 
     @app.get("/api/ping")
-    def ping():                                     # lets the phone tell "this is my PC" from any other web server
+    def ping(request: Request, response: Response):
+        if pong := getattr(request.state, "pong", None):
+            response.headers["X-AVS-Pong"] = pong
         return {"avs": 1}
 
     @app.get("/manifest.webmanifest")
@@ -113,11 +114,25 @@ def make_app(cfg: dict | None = None) -> FastAPI:
     def codex_directory() -> str:
         return cfg.get("codex_directory") or str(Path.home())
 
+    def codex_bridge():
+        binary = codex.find(cfg)
+        if not binary:
+            raise HTTPException(404, "Codex is not installed on the PC")
+        if "b" not in bridge:
+            bridge["b"] = codex.Bridge(binary, codex_directory())
+        return bridge["b"]
+
+    @app.on_event("shutdown")
+    async def stop_codex():
+        # Both listeners share this app and one app-server.
+        b = bridge.pop("b", None)
+        if b:
+            await b.close()
+
     @app.websocket("/codex-ws")
     async def codex_socket(websocket: WebSocket):
         """The Codex tab's one connection: JSON requests in (answered by id), Codex's notifications and questions out."""
         import asyncio
-        import contextlib
         if not websocket.client or not core.allowed(websocket.client.host, cfg) or not ok(websocket.cookies.get(COOKIE)):
             await websocket.close(code=4401)
             return
@@ -129,53 +144,79 @@ def make_app(cfg: dict | None = None) -> FastAPI:
             bridge["b"] = codex.Bridge(binary, codex_directory())
         b = bridge["b"]
         await websocket.accept()
-        queue: asyncio.Queue = asyncio.Queue()
-        b.listeners.add(queue)
-        for ask in b.pending():
-            queue.put_nowait(ask)
+        initial = [{"method": "avs/status", "params": {"running": b.running()}}, *b.pending()]
 
-        async def to_phone():
-            while True:
-                await websocket.send_json(await queue.get())
+        async def send_reply(sub, reply):
+            try:
+                await asyncio.wait_for(websocket.send_json(reply), events.SEND_TIMEOUT)
+            except Exception:
+                # A lost reply leaves the client waiting until it reconnects.
+                sub.close()
 
-        async def run(msg):
+        async def run(msg, sub):
             try:
                 params = msg.get("params") or {}
                 if msg["method"] == "thread/start":
                     params.setdefault("cwd", codex_directory())
                     params.setdefault("serviceName", "avs")
-                reply = {"id": msg["id"], "result": await b.call(msg["method"], params)}
+                if msg["method"] in {"thread/start", "turn/start", "turn/steer", "review/start", "thread/compact/start"}:
+                    with core.restart_lock() as acquired:
+                        if not acquired:
+                            raise codex.RpcError("AVS is restarting. Try again after reconnecting.")
+                        result = await b.call(msg["method"], params)
+                else:
+                    result = await b.call(msg["method"], params)
+                reply = {"id": msg["id"], "result": result}
             except codex.RpcError as e:
                 reply = {"id": msg["id"], "error": {"message": str(e)}}
             except Exception as e:
                 reply = {"id": msg["id"], "error": {"message": f"Could not reach Codex: {e}"}}
-            with contextlib.suppress(Exception):
-                await websocket.send_json(reply)
+            await send_reply(sub, reply)
 
-        sender = asyncio.create_task(to_phone())
+        async def control(msg, sub):
+            # Start or stop the codex app-server on the PC. close() fans avs/stopped; ensure() fans avs/started, so every phone keeps up.
+            try:
+                if msg.get("control") == "stop":
+                    await b.close()
+                elif msg.get("control") == "start":
+                    await b.ensure()
+                reply = {"id": msg.get("id"), "result": {"running": b.running()}}
+            except Exception as e:
+                reply = {"id": msg.get("id"), "error": {"message": str(e)}}
+            await send_reply(sub, reply)
+
         jobs: set = set()
-        try:
+
+        async def receive(sub):
             while True:
+                # RPC replies (including large thread histories) bypass the
+                # broadcast queue. Backpressure their producers separately.
+                if len(jobs) >= 16:
+                    await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
                 msg = await websocket.receive_json()
                 if not isinstance(msg, dict):
                     continue
                 if "answer" in msg and isinstance(msg.get("result"), dict):
                     await b.answer(msg["answer"], msg["result"])
-                elif isinstance(msg.get("method"), str) and "id" in msg:
-                    job = asyncio.create_task(run(msg))
+                elif msg.get("control") in ("start", "stop"):
+                    job = asyncio.create_task(control(msg, sub))
                     jobs.add(job)
                     job.add_done_callback(jobs.discard)
-        except Exception:
-            pass
+                elif isinstance(msg.get("method"), str) and "id" in msg:
+                    job = asyncio.create_task(run(msg, sub))
+                    jobs.add(job)
+                    job.add_done_callback(jobs.discard)
+
+        try:
+            await events.socket(websocket, b.listeners, initial, receive)
         finally:
-            b.listeners.discard(queue)
-            for t in (sender, *jobs):
-                t.cancel()
-            with contextlib.suppress(RuntimeError):
-                await websocket.close()
+            pending = list(jobs)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
 
     @app.get("/api/state")
-    def state():
+    async def state():                                   # async: prompts.pending() touches events of the server's loop
         st = core.get_state(root)
         view = dict(st)
         if st.get("kind") == "file":
@@ -185,7 +226,46 @@ def make_app(cfg: dict | None = None) -> FastAPI:
         target = opencode_target()
         return {"view": view, "outbox": core.listing(root, "outbox"), "inbox": core.listing(root, "inbox"),
                 "opencode_url": OC_PREFIX + target[2] if target else "", "opencode_directory": cfg.get("opencode_directory", "") if target else "",
-                "codex": bool(codex.find(cfg)), "codex_directory": codex_directory()}
+                "codex": bool(codex.find(cfg)), "codex_directory": codex_directory(), "claude": prompts.pending()}
+
+    # ---- AVS Code (codehost.py): its chats and terminals, in this same daemon ------------------------------------------
+    fan = {}
+    prompts = claude.Prompts(on_drop=lambda pid: fan["f"]({"t": "resolved", "id": "h:" + pid}))
+    host = codehost.install(app, cfg, ok=ok, cookie=COOKIE, codex_bridge=codex_bridge, prompts=prompts)
+    fan["f"] = host.hook_fan
+
+    # ---- Claude Code's prompts (see claude.py) ----------------------------------------------------------------------------
+
+    @app.post("/api/claude/ask")
+    async def claude_ask(request: Request):
+        try:
+            pid = prompts.add(await request.json())
+        except (ValueError, OverflowError) as e:
+            raise HTTPException(400, str(e))
+        import asyncio
+        item = prompts.items[pid]
+        host.hook_fan(host.hook_ask(pid, item))
+        # the push may be slow: never on the server's loop
+        asyncio.get_running_loop().run_in_executor(None, core.notify, cfg, "Claude Code is waiting",
+                                                   item["title"] + (f" · {item['where']}" if item["where"] else ""))
+        return {"id": pid}
+
+    @app.get("/api/claude/wait/{pid}")
+    async def claude_wait(pid: str, s: float = 25):
+        return await prompts.wait(pid, max(0.0, min(s, 50.0)))
+
+    @app.delete("/api/claude/{pid}")
+    async def claude_cancel(pid: str):                         # async: Prompts' events belong to the server's loop
+        prompts.cancel(pid)
+        host.hook_fan({"t": "resolved", "id": "h:" + pid})
+        return {"ok": True}
+
+    @app.post("/api/claude/answer/{pid}")
+    async def claude_answer(pid: str, request: Request):
+        if not prompts.answer(pid, await request.json()):
+            raise HTTPException(404, "Already answered, or Claude Code stopped waiting")
+        host.hook_fan({"t": "resolved", "id": "h:" + pid})
+        return {"ok": True}
 
     def box_file(box: str, name: str) -> Path:
         if box not in core.BOXES:
@@ -491,7 +571,47 @@ def main():
     threading.Thread(target=sweep, daemon=True).start()
     if cfg["relay"]:
         threading.Thread(target=relay.run_forever, args=(cfg, threading.Event()), daemon=True).start()
-    uvicorn.run(make_app(cfg), host="127.0.0.1" if cfg.get("tunnel_only") else "0.0.0.0", port=cfg["port"], log_level="warning", proxy_headers=False)
+    host = "127.0.0.1" if cfg.get("tunnel_only") else "0.0.0.0"
+    app = make_app(cfg)
+    protocol = access.guarded_protocol(cfg)
+    servers = [uvicorn.Server(uvicorn.Config(app, http=protocol, host=host, port=cfg["port"], log_level="warning", proxy_headers=False,
+                                                    timeout_graceful_shutdown=3))]
+    if cfg.get("tls_port") and not cfg.get("tunnel_only"):
+        # the same app over TLS on the home network, for AVS Code (§6b of code-app/docs/TERMINAL-DESIGN.md)
+        cert, key = core.tls_files(cfg)
+        servers.append(uvicorn.Server(uvicorn.Config(app, http=protocol, host=host, port=cfg["tls_port"], log_level="warning", proxy_headers=False,
+                                                     ssl_certfile=str(cert), ssl_keyfile=str(key), timeout_graceful_shutdown=3)))
+
+    import asyncio
+    import contextlib
+    import signal
+
+    for sv in servers:                              # one handler for both: each Server's own would stop only itself
+        sv.capture_signals = contextlib.nullcontext
+
+    async def serve():
+        loop = asyncio.get_running_loop()
+
+        def stop():
+            h = app.state.terms.get("h")
+            if h and not getattr(h, "_saved_on_stop", False):
+                h._saved_on_stop = True
+                with contextlib.suppress(Exception):
+                    h.save_all(force=True, stopping=True)   # first, while the sessions still run: they come back on start
+            for sv in servers:
+                if sv.should_exit:
+                    sv.force_exit = True            # a second signal: do not wait for open connections
+                sv.should_exit = True
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            loop.add_signal_handler(sig, stop)
+        await asyncio.gather(*(sv.serve() for sv in servers))
+    try:                                            # the loop uvicorn.run would pick (uvloop when installed)
+        import uvloop
+        factory = uvloop.new_event_loop
+    except ImportError:
+        factory = None
+    with asyncio.Runner(loop_factory=factory) as runner:
+        runner.run(serve())
 
 
 if __name__ == "__main__":
