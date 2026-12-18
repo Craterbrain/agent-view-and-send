@@ -32,6 +32,11 @@ fn matches(candidate: &str, expected: &str) -> bool {
     !candidate.is_empty() && bool::from(candidate.as_bytes().ct_eq(expected.as_bytes()))
 }
 
+/// Signed discovery request and the only acceptable response for this host and nonce.
+pub fn challenge(token: &str, host: &str, nonce: &str) -> (String, String) {
+    (format!("{nonce}.{}", proof(token, "ping", host, nonce)), proof(token, "pong", host, nonce))
+}
+
 fn proof(token: &str, domain: &str, host: &str, nonce: &str) -> String {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(token.as_bytes()).expect("HMAC accepts all key lengths");
@@ -127,11 +132,11 @@ mod tests {
     #[test]
     fn discovery_scope() {
         let nonce = "1777777777.12345678-1234-1234-1234-123456789abc";
-        let ping = format!("{}.{}", nonce, proof("secret", "ping", "host", nonce));
+        let (ping, pong) = challenge("secret", "host", nonce);
         let now = 1777777777.;
         assert_eq!(
             discover("secret", "host", &ping, now + 120.),
-            Some(proof("secret", "pong", "host", nonce))
+            Some(pong)
         );
         assert!(discover("secret", "host", &ping, now - 121.).is_none());
         assert!(discover("secret", "other", &ping, now).is_none());

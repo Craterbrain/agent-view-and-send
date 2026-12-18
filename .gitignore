@@ -3,3 +3,9 @@ android/debug.keystore
 code-app/build/
 code-app/debug.keystore
 /native/target/
+
+# Ignore residue in checkouts upgraded from the previous daemon.
+.venv/
+__pycache__/
+.pytest_cache/
+*.pyc

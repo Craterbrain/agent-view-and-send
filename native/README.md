@@ -15,6 +15,7 @@ Keep the binary in this checkout. It locates the browser assets in `web/`, the t
 - `avs serve` starts the HTTP and TLS listeners, chat providers, file and view routes, terminal sessions and relay. The service reads the existing AVS configuration and data directory.
 - `avs hook claude` handles Claude permission requests and questions. `avs hook term` delivers terminal events.
 - `avs mcp` exposes send, show, html, inbox, comments, wait, status and clear over local standard input and output. Configure the MCP client with the absolute path to `avs.sh` and the single argument `mcp`.
+- `avs tunnel-check` reads the latest relay address from the paired topic and verifies a fresh signed response. It exits successfully only if the remote endpoint proves it knows the pairing secret.
 - `avs __health` checks the running daemon. `avs restart --check` previews blockers. Use `avs restart` to check other sessions and compact the requesting chat after its turn finishes. Unchanged chats skip repeat compaction. An explicit `--no-compact` keeps the checks. An explicit `--force` bypasses both and can interrupt work.
 
 The library in `src/` shares storage, authorization, transcript, event, child process and PTY operations. The production binary lives in `src/bin/avs/`. The separate offline chat and loopback hosts are test utilities.

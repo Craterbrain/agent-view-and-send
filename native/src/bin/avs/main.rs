@@ -32,6 +32,7 @@ usage: avs COMMAND ...
   avs clear                 empty the View tab
   avs pair                  show the pairing QR (scan it in the Android app) and the link
   avs restart [--check | --no-compact | --force]   guard other work and compact this Codex or Claude chat if needed
+  avs tunnel-check          authenticate the latest published tunnel address
   avs mcp                   expose AVS tools over MCP stdio
   avs status | serve
 ";
@@ -142,6 +143,10 @@ fn main() -> ExitCode {
             };
         }
         "mcp" => return avs_chat::net::block_on(mcp::run()),
+        "tunnel-check" => {
+            let cfg = store::load_config(false);
+            return if avs_chat::net::block_on(serve::relay::probe(&cfg)) { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+        }
         "__health" => {
             return match avs_chat::net::block_on(restart::health(&store::load_config(false))) {
                 Ok(()) => ExitCode::SUCCESS,
