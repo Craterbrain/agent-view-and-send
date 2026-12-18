@@ -15,6 +15,8 @@ Android app (WebView shell) ──► home Wi-Fi: http://PC:8787
 PC:  avs.service (Rust, Tokio and Hyper)  +  `avs` command for the agent  +  ~/AVS/{outbox,inbox,view}
 ```
 
+[Current security precautions](#safety) · [Device security diagram and guide](#device-security-preview)
+
 ## Requirements
 - A Linux PC with a current stable [Rust toolchain](https://rustup.rs), a C compiler, make and OpenSSL. The daemon uses pidfds and `close_range` (Linux 5.11+).
 - An Android phone (8.0+). Signed APKs of both apps are on the [Releases](https://github.com/Craterbrain/agent-view-and-send/releases) page. To build them
@@ -179,6 +181,14 @@ AVS gives a paired phone access to a folder on your PC and lets an agent put pag
 - **Notifications** go through [ntfy.sh](https://ntfy.sh) (or your own UnifiedPush distributor) on a secret, per-install topic; they carry a title and a few words,
   not file contents. The tunnel address is also posted to that topic.
 - **Not audited.** This is a personal tool shared as is. It has not had a security review. Run it on a machine and network where that is acceptable.
+
+## Device security preview
+
+The development build gives each pairing its own daily access key and limits plain HTTP to the PC. **The current public build still uses a shared token and allows plain HTTP on the LAN by default.** See [Safety](#safety) for the current settings.
+
+[Download the dark-mode guide](https://raw.githubusercontent.com/Craterbrain/agent-view-and-send/main/docs/avs-security-guide.html) and open it in a browser, or run `avs show docs/avs-security-guide.html` from a clone.
+
+![Development preview showing how AVS checks a phone’s daily access key over pinned LAN TLS or a Cloudflare tunnel, and how to revoke a pairing](docs/avs-security-guide.png)
 
 ## Tests
 Build the release binary first, then run `cargo test --locked --manifest-path native/Cargo.toml`. Install Hugo for Markdown tests and a JDK for Android sudo interoperability tests. Run `code-app/tools/fetch-libghostty.sh` for terminal screen restoration coverage. See [the Rust guide](native/README.md) for details.

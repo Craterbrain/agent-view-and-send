@@ -1,0 +1,45 @@
+<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>AVS security</title>
+<style>html{color-scheme:dark;background:#10161e;color:#edf3fa}body{--foreground:#edf3fa;--background:#10161e;--viz-series-1:#53ded1;--viz-series-2:#ffb75c;font:16px/1.5 system-ui;max-width:760px;margin:auto;padding:18px}h1{font-size:25px}h2{font-size:19px}p{margin:8px 0}</style>
+<div style="color:#ffb75c;font-weight:600">Development preview</div>
+<p>The public build still uses a shared token and allows HTTP on the LAN by default. The diagram and device commands below describe the updated build.</p>
+<h1>How AVS protects access to your PC</h1>
+<p>Protect the pairing QR like a password. Each new pairing gets its own secret. Devices paired with the same QR share access. Anyone with a copy can access your PC until you revoke it.</p>
+<div id="avs-flow">
+<style>
+#avs-flow{--a:var(--viz-series-1);--b:var(--viz-series-2);text-align:center;line-height:1.45;padding:12px 0;color:var(--foreground)}
+#avs-flow .node{padding:10px 6px;border-radius:10px;background:color-mix(in srgb,var(--tone,var(--a)) 10%,var(--background));border:1px solid color-mix(in srgb,var(--tone,var(--a)) 55%,var(--background))}
+#avs-flow .routes{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+#avs-flow small{display:block;font-size:13px}
+#avs-flow .warn{--tone:var(--b)}
+#avs-flow .arrow{display:block;margin:5px auto;width:16px;height:24px;stroke:currentColor;fill:none;stroke-width:1.5}
+#avs-flow strong{font-weight:600}
+#avs-flow .gate{max-width:430px;margin:auto}
+@media(max-width:490px){#avs-flow .routes{grid-template-columns:1fr}#avs-flow .routes .node{padding:6px}}
+</style>
+<svg width="42" height="62" viewBox="0 0 42 62" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="4" y="2" width="34" height="58" rx="7"/><path d="M16 7h10M15 55h12"/><g stroke="var(--a)" stroke-width="2"><circle cx="16" cy="30" r="5"/><path d="M21 30H32m-3 0v5m-4-5v3"/></g></svg>
+<div><strong>Paired phone</strong><small>Private pairing secret → daily access key</small></div>
+<svg class="arrow"><path id="avs-down" d="M8 0V22M2 16L8 22L14 16"/></svg>
+<div class="text-small" style="margin-bottom:6px">Phone connection paths</div>
+<div class="routes">
+<div class="node"><strong>AVS Code · LAN</strong><small>Pinned TLS · 8788</small><small>When paired for TLS, the phone verifies the PC key and encrypts traffic.</small></div>
+<div class="node warn"><strong>Cloudflare tunnel</strong><small>HTTPS ends at Cloudflare</small><small>The relay can read the daily access key and ordinary terminal traffic.</small></div>
+</div>
+<svg class="arrow"><use href="#avs-down"/></svg>
+<div class="node gate"><strong>PC · Is the connecting address allowed?</strong><small>Private networks or local connections, including the tunnel agent</small><small>Outside the list → connection dropped</small></div>
+<svg class="arrow"><use href="#avs-down"/></svg>
+<div class="node gate"><strong>Does the credential match the request?</strong><small>Signed ping → discovery only<br>Invalid or replayed discovery → dropped<br>Missing or wrong access token → dropped</small></div>
+<svg class="arrow"><use href="#avs-down"/></svg>
+<svg width="84" height="52" viewBox="0 0 84 52" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><rect x="3" y="1" width="78" height="41" rx="4"/><path d="M42 42V50M26 50H58M3 10H81"/><path stroke="var(--a)" stroke-width="2" d="M13 18l7 6-7 6m12 0h14"/></svg>
+<div><strong>Authenticated access</strong><small>Files · terminal sessions · agent commands</small></div>
+</div>
+<div style="padding:10px 12px;border-left:3px solid #ffb75c;background:#212329"><strong>Local services only</strong> · <code>127.0.0.1:8787</code><br><small>Hooks, restart checks and the tunnel agent use this port. No LAN access.</small></div>
+<h2>How the phone finds the PC</h2>
+<p>Both sides prove they know the secret using separate HMAC-SHA256 signatures over the host, time and a random value. AVS rejects repeated proofs and timestamps more than two minutes off. A valid reply only confirms the address.</p>
+<h2>What unlocks a session</h2>
+<p>The PC and phone independently derive the same access key at midnight UTC. A two-minute overlap covers clock differences. A phone can skip days offline and still reconnect. AVS checks the key on HTTP requests and WebSocket connections. Keep view links private because they can contain the current key.</p>
+<h2>How to remove a lost phone</h2>
+<p>Run <code>avs devices</code> to see names. Use <code>avs revoke phone</code> for a device named phone. AVS closes its connections and rejects its credentials. Devices paired separately keep working.</p>
+<h2>Upgrading old pairings</h2>
+<p>Pairings made before the upgrade use the static <code>legacy</code> key. Run <code>avs pair phone</code> and pair each app on that phone. Use a different name for each additional device. Once every app reconnects with a new key, run <code>avs revoke legacy</code>.</p>
+<h2>When a command needs sudo</h2>
+<p>Use the AVS Code secure sudo sheet. Across the relay, the app verifies the paired PC key and separately encrypts the prompt and reply. Passwords typed into the ordinary terminal do not get that extra protection.</p>
