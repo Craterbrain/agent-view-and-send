@@ -1,7 +1,0 @@
-fastapi
-uvicorn[standard]
-httptools
-httpx
-python-multipart
-websockets
-cryptography

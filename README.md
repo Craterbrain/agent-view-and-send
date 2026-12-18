@@ -12,12 +12,11 @@ Lets an AI agent running on your PC **show you things on your Android phone** (a
 Android app (WebView shell) ──► home Wi-Fi: http://PC:8787
                             └─► anywhere: Cloudflare quick tunnel (cloudflared, no account)
                                 the tunnel address is posted to a secret ntfy topic that the phone reads
-PC:  avs.service (FastAPI + a small Rust library)  +  `avs` command for the agent  +  ~/AVS/{outbox,inbox,view}
+PC:  avs.service (Rust, Tokio and Hyper)  +  `avs` command for the agent  +  ~/AVS/{outbox,inbox,view}
 ```
 
 ## Requirements
-- A Linux PC with Python 3.10+ and a Rust toolchain ([rustup](https://rustup.rs), Rust 1.85+ for edition 2024). Developed on Arch; nothing is
-  distribution-specific, but only Linux has been tried. The daemon needs Linux pidfds and `close_range` (kernel 5.11+).
+- A Linux PC with a current stable [Rust toolchain](https://rustup.rs), a C compiler, make and OpenSSL. The daemon uses pidfds and `close_range` (Linux 5.11+).
 - An Android phone (8.0+). Signed APKs of both apps are on the [Releases](https://github.com/Craterbrain/agent-view-and-send/releases) page. To build them
   yourself instead: a JDK (17+) and the Android SDK command-line tools (build-tools 35, platform 35, under `~/Android/sdk` or `$ANDROID_HOME`); AVS Code also
   needs the Android NDK.
@@ -28,17 +27,23 @@ PC:  avs.service (FastAPI + a small Rust library)  +  `avs` command for the agen
 ## Install
 On the PC, from a clone of this repository:
 ```
-python -m venv .venv && .venv/bin/pip install -r requirements.txt
-cargo build --release --locked --manifest-path native/Cargo.toml   # native/target/release/libavs_chat.so; AVS will not start without it
-ln -s "$PWD/avs.sh" ~/.local/bin/avs                                  # the command the agent runs
+cargo build --release --locked --manifest-path native/Cargo.toml --bin avs
+mkdir -p ~/.local/bin
+ln -s "$PWD/avs.sh" ~/.local/bin/avs
 mkdir -p ~/.config/systemd/user && sed "s|@DIR@|$PWD|g" contrib/avs.service > ~/.config/systemd/user/avs.service
 systemctl --user daemon-reload && systemctl --user enable --now avs
 systemctl --user status avs           # running? (journalctl --user -u avs shows why if not)
 avs pair                               # prints the pairing QR and avs://pair?… link (it is the key to your files; keep it private)
 ```
-The first start writes `~/.config/avs/config.json` (mode 600) with a fresh token; the comments in `avs/core.py` describe every setting. For the home-Wi-Fi path
+The first start writes `~/.config/avs/config.json` (mode 600) with a fresh token; see `native/src/store.rs` for defaults. For the home-Wi-Fi path
 allow the ports once, for example `sudo ufw allow from 192.168.0.0/16 to any port 8787,8788 proto tcp` (8788 is AVS Code's encrypted port; the tunnel needs
-neither). After pulling a new version, rebuild the Rust library and run `avs restart`.
+neither). After pulling a new version, rebuild the binary and run `avs restart`.
+
+### Upgrading an existing installation
+
+Rebuild the binary, regenerate the systemd user unit with the `sed` command above, then run `systemctl --user daemon-reload` and `avs restart`. Check for old overrides with `systemctl --user cat avs`. The effective command should end in `native/target/release/avs serve`. Keep your existing config, pairing and data. Update external Claude hooks to the command below. The old virtual environment and shared AVS library can be removed once the new service is healthy.
+
+For an MCP client, configure the absolute path to `avs.sh` as the executable with `["mcp"]` as its arguments. This provides send, show, html, inbox, comments, wait, status and clear over stdio.
 
 On the phone: install `avs-<version>.apk` from [Releases](https://github.com/Craterbrain/agent-view-and-send/releases) (open it on the phone, or
 `adb install` it; check it against the release's `SHA256SUMS`). Or build it with `android/build.sh` (plain SDK tools, no Gradle; it signs with a throwaway debug
@@ -60,7 +65,7 @@ avs restart                            # picks up the PC copy
 ```
 To build the app yourself, run the same fetch, then `code-app/build.sh` and `adb install -r code-app/build/avs-code.apk`.
 
-`fetch-libghostty.sh` downloads prebuilt libghostty-vt from GitHub releases; `code-app/tools/build-libghostty.sh` builds it from Ghostty's signed source instead
+`fetch-libghostty.sh` uses curl and jq to download prebuilt libghostty-vt from GitHub releases; `code-app/tools/build-libghostty.sh` builds it from Ghostty's signed source instead
 (needs zig and minisign). The PC copy in `code-app/native/pc/` lets AVS keep a mirror of each terminal screen, so a phone that reconnects sees the screen as it
 was; restart AVS after fetching it. Pair AVS Code with the same `avs pair` link.
 
@@ -68,8 +73,8 @@ To answer Claude Code's permission prompts and `AskUserQuestion` questions from 
 `~/.claude/settings.json` (sessions AVS starts get it automatically):
 ```json
 {"hooks": {
-  "PermissionRequest": [{"matcher": "*", "hooks": [{"type": "command", "command": "python3 -I /path/to/avs/hooks/claude_hook.py", "timeout": 960}]}],
-  "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "python3 -I /path/to/avs/hooks/claude_hook.py", "timeout": 960}]}]
+  "PermissionRequest": [{"matcher": "*", "hooks": [{"type": "command", "command": "/path/to/avs/avs.sh hook claude", "timeout": 960}]}],
+  "PreToolUse": [{"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "/path/to/avs/avs.sh hook claude", "timeout": 960}]}]
 }}
 ```
 The hook waits up to 15 minutes (`AVS_CLAUDE_WAIT`) for an answer; "Answer on PC", no answer, or AVS not running all fall back to Claude Code's own prompt.
@@ -140,7 +145,7 @@ through the tunnel.
 ### Restarting AVS
 Use `avs restart` rather than restarting the service directly. It first checks for work a restart would break: running Codex turns and background commands,
 Claude chats mid-turn, unanswered questions and live terminals. If an agent runs it from inside an AVS chat, it waits for that turn to finish and compacts
-that chat before restarting. A separate unit then checks the new process answers (`journalctl --user -u avs-guarded-restart -f`).
+that chat before restarting unless it is unchanged since the last successful compaction. A separate unit then checks the new process answers (`journalctl --user -u avs-guarded-restart -f`).
 
 ```
 avs restart --check        # list what would block a restart; changes nothing
@@ -176,8 +181,7 @@ AVS gives a paired phone access to a folder on your PC and lets an agent put pag
 - **Not audited.** This is a personal tool shared as is. It has not had a security review. Run it on a machine and network where that is acceptable.
 
 ## Tests
-Build the Rust library first (see Install), then `.venv/bin/pip install -r requirements-dev.txt && .venv/bin/python -m pytest tests` and
-`cargo test --manifest-path native/Cargo.toml`. The Markdown tests are skipped if Hugo is not installed, and the terminal screen tests if libghostty is not fetched.
+Build the release binary first, then run `cargo test --locked --manifest-path native/Cargo.toml`. Install Hugo for Markdown tests and a JDK for Android sudo interoperability tests. Run `code-app/tools/fetch-libghostty.sh` for terminal screen restoration coverage. See [the Rust guide](native/README.md) for details.
 
 ## License
 MIT, see [LICENSE](LICENSE).

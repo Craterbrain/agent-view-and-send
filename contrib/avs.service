@@ -5,7 +5,7 @@ Description=AVS (Agent View and Send)
 After=network-online.target
 
 [Service]
-ExecStart=@DIR@/.venv/bin/python -m avs.server
+ExecStart=@DIR@/native/target/release/avs serve
 WorkingDirectory=@DIR@
 Restart=always
 RestartSec=5
