@@ -1361,3 +1361,20 @@ pub fn clean_code_inbox(root: &Path, t: &Mutex<Transcripts>, keep_days: f64, kee
     }
     gone
 }
+
+/// Restart managed chat children only. Terminal sessions have separate owners.
+pub async fn restart_idle(app: &Shared) -> Result<String, String> {
+    let chats: Vec<_> = app.cc.chats.borrow().iter().filter(|c| c.running()).cloned().collect();
+    let mut guards = vec![];
+    for c in &chats {
+        guards.push(c.lock.try_lock().map_err(|_| "Claude is changing sessions")?);
+        if c.busy() || c.compacting.get() || app.cc.has_ask(c) {
+            return Err("Claude has an active turn, compaction or question".into());
+        }
+    }
+    for c in &chats {
+        c.stop_proc().await;
+        ensure_locked(app, c).await?;
+    }
+    Ok(format!("Restarted {} managed Claude chats", chats.len()))
+}

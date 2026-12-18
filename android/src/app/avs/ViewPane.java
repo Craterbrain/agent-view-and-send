@@ -69,7 +69,7 @@ final class ViewPane {
     /** Shows view state `v` (from /api/state) from the PC at `base`; again only when it changed, unless force. */
     void show(JSONObject v, String base, String token, boolean force) {
         long rev = v.optLong("rev");
-        if (!force && rev == shownRev && base.equals(this.base)) return;
+        if (!force && rev == shownRev && base.equals(this.base) && token.equals(this.token)) return;
         boolean sameLive = v.optBoolean("live") && rev != shownRev && shownRev != -1;
         this.base = base; this.token = token;
         shownRev = rev;

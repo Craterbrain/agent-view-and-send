@@ -16,6 +16,17 @@ public final class PairedPing {
         return Base64.getUrlEncoder().withoutPadding().encodeToString(mac.doFinal(message.getBytes(StandardCharsets.UTF_8)));
     }
 
+    // Prefix is local storage metadata. The pairing seed must never be sent as a cookie.
+    public static String access(String credential) {
+        return accessAt(credential, System.currentTimeMillis() / 86400000L);
+    }
+
+    public static String accessAt(String credential, long day) {
+        if (!credential.startsWith("seed:")) return credential;
+        try { return proof(credential.substring(5), "avs/access/v1/" + day); }
+        catch (Exception e) { throw new IllegalStateException("Unable to derive access key", e); }
+    }
+
     public static boolean check(HttpURLConnection c, String token, int ms) {
         try {
             if (token.isEmpty()) return false;

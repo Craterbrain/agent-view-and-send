@@ -22,6 +22,12 @@ final class CodexTurn {
         if (version == requested) set("active".equals(status) && inProgress ? lastTurn : "");
     }
 
+    String activity(boolean sending, boolean waitingForAnswer) {
+        if (waitingForAnswer) return "";
+        if (active()) return "Working…";
+        return sending ? "Sending…" : "";
+    }
+
     boolean showStop(String text, boolean hasFiles) {
         return active() && text.trim().isEmpty() && !hasFiles;
     }

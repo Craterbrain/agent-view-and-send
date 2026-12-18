@@ -147,12 +147,21 @@ fn write_private(p: &Path, data: &[u8]) -> io::Result<()> {
     fs::set_permissions(p, fs::Permissions::from_mode(0o600))
 }
 
+/// Read one complete snapshot. Live reconfiguration must fail closed on invalid JSON.
+pub fn checked_config() -> io::Result<Config> {
+    let file: Map<String, Value> = serde_json::from_slice(&fs::read(config_path())?)?;
+    let mut full = defaults();
+    full.extend(file);
+    Ok(Config(full))
+}
+
 pub fn load_config(create: bool) -> Config {
     let path = config_path();
     let file = read_object(&path);
     let mut full = defaults();
     full.extend(file.clone());
     let has = |k: &str| full.get(k).is_some_and(|v| truthy(Some(v)));
+    let new_install = !has("token");
     if !(has("token") && has("topic")) {
         let token = if has("token") { full["token"].clone() } else { json!(token_urlsafe::<24>()) };
         let topic = if has("topic") { full["topic"].clone() } else { json!(format!("avs-{}", token_urlsafe::<18>())) };
@@ -160,6 +169,10 @@ pub fn load_config(create: bool) -> Config {
         full.insert("topic".into(), topic.clone());
         if create {
             let mut cur = file;
+            if new_install {
+                cur.insert("device_only".into(), json!(true));
+                full.insert("device_only".into(), json!(true));
+            }
             cur.insert("token".into(), token);
             cur.insert("topic".into(), topic);
             let _ = write_private(&path, &pretty(&Value::Object(cur)));
@@ -589,17 +602,16 @@ pub fn urlencode(pairs: &[(&str, String)]) -> String {
 }
 
 /// What the QR code holds. The Android app reads it once and keeps it.
-pub fn pairing_link(cfg: &Config) -> Result<String, String> {
+pub fn pairing_link(cfg: &Config, seed: &str) -> Result<String, String> {
     if cfg.flag("tunnel_only") && !cfg.flag("relay") {
         return Err("\"tunnel_only\" needs \"relay\": true, or the phone has no way to reach the PC.".into());
     }
-    let mut q: Vec<(&str, String)> = vec![("token", cfg.token().to_string())];
+    let mut q: Vec<(&str, String)> = vec![("seed", seed.to_string())];
     let host = || if cfg.str("lan_host").is_empty() { lan_address() } else { cfg.str("lan_host").to_string() };
-    if !cfg.flag("tunnel_only") {
-        q.push(("lan", format!("http://{}:{}", host(), cfg.port())));
-        if cfg.flag("tls_port") {
-            q.push(("lans", format!("https://{}:{}", host(), cfg.u64("tls_port", 0))));
-        }
+    if !cfg.flag("tunnel_only") && !cfg.flag("loopback_only") && cfg.flag("tls_port") {
+        q.push(("lans", format!("https://{}:{}", host(), cfg.u64("tls_port", 0))));
+    } else if !cfg.flag("relay") {
+        return Err("Phone pairing requires LAN TLS or the HTTPS tunnel.".into());
     }
     if cfg.flag("tls_port") || cfg.flag("relay") {
         q.push(("fp", tls_fingerprint().map_err(|e| format!("Could not read the TLS key: {e}"))?));

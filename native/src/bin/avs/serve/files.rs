@@ -32,7 +32,8 @@ pub async fn static_file(name: &str, req: &Req) -> Resp {
 
 /// The OpenCode web UI to proxy: (base address, basic auth, path), when one is configured.
 pub fn opencode_target(app: &App) -> Option<(String, Option<(String, String)>, String)> {
-    let raw = app.cfg.str("opencode_url");
+    let cfg = app.cfg.borrow();
+    let raw = cfg.str("opencode_url");
     let u = store::split_url(raw)?;
     if !(u.scheme == "http" || u.scheme == "https") || u.host.is_empty() {
         return None;
@@ -47,7 +48,7 @@ pub fn opencode_target(app: &App) -> Option<(String, Option<(String, String)>, S
     Some((base, auth, u.path.to_string()))
 }
 
-pub async fn state(app: &Shared) -> Resp {
+pub async fn state(app: &Shared, credential: &str) -> Resp {
     let root = app.root.clone();
     let lists = tokio::task::spawn_blocking(move || (store::get_state(&root), store::listing_json(&root, "outbox"), store::listing_json(&root, "inbox")))
         .await;
@@ -56,12 +57,12 @@ pub async fn state(app: &Shared) -> Resp {
     let s = |k: &str| st.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     match s("kind").as_str() {
         "file" => {
-            view.insert("src".into(), json!(format!("/v/{}/{}", app.token, s("path"))));
+            view.insert("src".into(), json!(format!("/v/{}/{}", credential, s("path"))));
         }
         "proxy" => {
             let port = st.get("port").cloned().unwrap_or(Value::Null);
             let port = port.as_u64().map(|p| p.to_string()).unwrap_or_else(|| port.to_string());
-            view.insert("src".into(), json!(format!("/p/{}/{port}/{}", app.token, s("rest"))));
+            view.insert("src".into(), json!(format!("/p/{}/{port}/{}", credential, s("rest"))));
         }
         _ => {}
     }
@@ -69,7 +70,7 @@ pub async fn state(app: &Shared) -> Resp {
     json(json!({
         "view": view, "outbox": outbox, "inbox": inbox,
         "opencode_url": target.as_ref().map(|t| format!("/oc{}", t.2)).unwrap_or_default(),
-        "opencode_directory": if target.is_some() { app.cfg.str("opencode_directory") } else { "" },
+        "opencode_directory": if target.is_some() { app.cfg.borrow().str("opencode_directory").to_owned() } else { String::new() },
         "codex": app.codex.binary().is_some(), "codex_directory": app.codex.directory(),
         "claude": app.prompts.pending(),
     }))
@@ -181,7 +182,8 @@ pub async fn upload(app: &Shared, req: &mut Req, code: bool) -> Resp {
     } else {
         app.root.join("inbox")
     };
-    let paths = match receive(req, &dest, app.cfg.u64("max_upload_mb", 2048)).await {
+    let limit = app.cfg.borrow().u64("max_upload_mb", 2048);
+    let paths = match receive(req, &dest, limit).await {
         Ok(p) => p,
         Err(r) => return r,
     };

@@ -43,7 +43,7 @@ pub async fn probe(cfg: &Config) -> bool {
             return false;
         };
         let nonce = format!("{}.{}", store::now() as u64, uuid.trim());
-        let (ping, pong) = access::challenge(cfg.token(), host, &nonce);
+        let (ping, pong) = access::challenge(&super::devices::local_token(cfg), host, &nonce);
         if let Ok(r) = net::fetch(
             "GET",
             &format!("{url}/api/ping"),

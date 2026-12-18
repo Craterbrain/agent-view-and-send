@@ -42,7 +42,9 @@ final class CodexScreen {
     private final String newCwd;
     private final CodexTurn turn = new CodexTurn();
     private int openGeneration;
-    private final LinearLayout msgs, asks;
+    private final LinearLayout msgs, asks, liveRow;
+    private final TextView liveLabel;
+    private final java.util.Set<Integer> sending = new java.util.HashSet<>();
     private final ScrollView scroll;
     private final TextView titleView, status, limit;
     private final EditText input;
@@ -110,6 +112,19 @@ final class CodexScreen {
         asks = u.column();
         asks.setPadding(u.dp(12), 0, u.dp(12), 0);
         box.addView(u.capped(asks, 0.6f));      // a long question scrolls instead of running off the screen
+        liveRow = u.row();
+        liveRow.setPadding(u.dp(16), u.dp(4), u.dp(16), u.dp(4));
+        liveRow.setGravity(Gravity.CENTER_VERTICAL);
+        ProgressBar throbber = new ProgressBar(a);
+        throbber.setIndeterminate(true);
+        throbber.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(u.acc));
+        throbber.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        liveRow.addView(throbber, u.margins(u.dp(20), u.dp(20), 0, 0, 10, 0));
+        liveLabel = u.text("", 13, u.mute);
+        liveLabel.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        liveRow.addView(liveLabel, Ui.weight(1));
+        liveRow.setVisibility(View.GONE);
+        box.addView(liveRow);
         attachedLine = u.text("", 13, u.acc);
         attachedLine.setPadding(u.dp(18), u.dp(2), u.dp(18), u.dp(2));
         attachedLine.setVisibility(View.GONE);
@@ -192,6 +207,7 @@ final class CodexScreen {
     private void clearConnection() {
         openGeneration++;
         calls.clear();
+        sending.clear();
         pendingAsks.clear();
         drawAsks();
         turn.set("");
@@ -229,7 +245,7 @@ final class CodexScreen {
             try {
                 String base = net.find();
                 if (base.isEmpty()) throw new java.io.IOException("Cannot reach your PC");
-                w = new Ws(base, "/codex-ws", "avs=" + net.prefs.getString("token", ""), 15000, net.factoryFor(base));
+                w = new Ws(base, "/codex-ws", "avs=" + app.avs.shared.PairedPing.access(net.prefs.getString("token", "")), 15000, net.factoryFor(base));
                 w.setTimeout(60000);
                 if (!wanted || owner != reader) break;
                 final Ws current = w;
@@ -260,6 +276,10 @@ final class CodexScreen {
         if (w == null) { Toast.makeText(a, "Not connected to Codex yet", Toast.LENGTH_SHORT).show(); return; }
         int id = nextId++;
         if (ok != null) calls.put(id, ok);
+        if ("thread/start".equals(method) || "turn/start".equals(method)) {
+            sending.add(id);
+            drawLive();
+        }
         String m = TermConn.json("id", id, "method", method, "params", params == null ? new JSONObject() : params).toString();
         sender.execute(() -> { try { w.sendText(m); } catch (Exception ignored) { } });
     }
@@ -283,6 +303,7 @@ final class CodexScreen {
     // ---- events ------------------------------------------------------------------------------------------------------------
     private void incoming(JSONObject m) {
         if (m.has("id") && !m.has("method") && !m.has("ask")) {
+            if (sending.remove(m.optInt("id"))) drawLive();
             Consumer<JSONObject> c = calls.remove(m.optInt("id"));
             JSONObject err = m.optJSONObject("error");
             if (err != null) { Toast.makeText(a, err.optString("message", "Codex failed"), Toast.LENGTH_LONG).show(); return; }
@@ -295,7 +316,7 @@ final class CodexScreen {
         boolean mine = threadId != null && threadId.equals(p.optString("threadId"));
         switch (method) {
             case "serverRequest/resolved": pendingAsks.remove(p.optInt("requestId")); drawAsks(); break;
-            case "avs/stopped": turn.set(""); drawSend(); status.setVisibility(View.VISIBLE); status.setText("Codex stopped on the PC"); break;
+            case "avs/stopped": sending.clear(); turn.set(""); drawSend(); status.setVisibility(View.VISIBLE); status.setText("Codex stopped on the PC"); break;
             case "avs/started": status.setVisibility(View.GONE); break;
             case "account/rateLimits/updated": checkLimit(); break;
             case "thread/status/changed": if (mine) statusChanged(p.optJSONObject("status")); break;
@@ -677,7 +698,22 @@ final class CodexScreen {
             : n + (n == 1 ? " attachment" : " attachments") + " ready  ·  tap to remove");
     }
 
+    private void drawLive() {
+        boolean waiting = false;
+        for (JSONObject ask : pendingAsks.values()) {
+            JSONObject params = ask.optJSONObject("params");
+            if (threadId != null && params != null && threadId.equals(params.optString("threadId"))) {
+                waiting = true;
+                break;
+            }
+        }
+        String label = turn.activity(!sending.isEmpty(), waiting);
+        if (!label.contentEquals(liveLabel.getText())) liveLabel.setText(label);
+        liveRow.setVisibility(label.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
     private void drawSend() {
+        drawLive();
         boolean busy = turn.active();
         boolean stop = turn.showStop(input.getText().toString(), !attached.isEmpty() || uploading > 0);
         sendBtn.setImageResource(stop ? R.drawable.ic_stop : R.drawable.ic_send);
@@ -889,6 +925,7 @@ final class CodexScreen {
 
     // ---- Codex's questions (approvals; with "never" they rarely come) -----------------------------------------------------
     private void drawAsks() {
+        drawLive();
         asks.removeAllViews();
         for (Map.Entry<Integer, JSONObject> e : pendingAsks.entrySet()) {
             int id = e.getKey();

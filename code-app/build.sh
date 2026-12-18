@@ -5,8 +5,8 @@ cd "$(dirname "$0")"
 SDK=${ANDROID_HOME:-$HOME/Android/sdk}; BT=$SDK/build-tools/35.0.0; JAR=$SDK/platforms/android-35/android.jar
 rm -rf build && mkdir -p build/gen build/classes
 $BT/aapt2 compile --dir res -o build/res.zip
-$BT/aapt2 link -o build/base.apk -I $JAR --manifest AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34 --version-code 10 --version-name 0.7.3 --java build/gen build/res.zip
-{ javac --release 17 -cp $JAR -d build/classes ../shared/PairedPing.java $(find src build/gen -name "*.java") 2>&1 | grep -v "^Note:" || true; }
+$BT/aapt2 link -o build/base.apk -I $JAR --manifest AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34 --version-code 12 --version-name 0.8.1 --java build/gen build/res.zip
+javac --release 17 -cp $JAR -d build/classes ../shared/PairedPing.java $(find src build/gen -name "*.java")
 test -f build/classes/app/avs/code/Main.class || { echo "compile failed"; exit 1; }
 $BT/d8 --release --lib $JAR --min-api 26 --output build $(find build/classes -name '*.class')
 native/jni/build.sh "$(pwd)/build" >/dev/null                         # libavsterm.so per ABI (the terminal: libghostty-vt + JNI)

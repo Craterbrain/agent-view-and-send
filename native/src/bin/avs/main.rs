@@ -30,7 +30,11 @@ usage: avs COMMAND ...
   avs comments [--new] [--page TEXT] [--json]   the comments the person wrote on pages (one box per Markdown page, one per checklist item); --new: only those not reported before
   avs clean [--days N] [--dry-run]   delete outbox files older than N days (default: outbox_keep_days from the config; nothing if 0)
   avs clear                 empty the View tab
-  avs pair                  show the pairing QR (scan it in the Android app) and the link
+  avs pair [NAME]           create a private device QR and link
+  avs devices               list credentials without their secrets
+  avs revoke NAME           disable a device and disconnect its sessions
+  avs restart tunnel|network|codex|claude   restart only that component
+  avs reload config         apply live settings and report pending changes
   avs restart [--check | --no-compact | --force]   guard other work and compact this Codex or Claude chat if needed
   avs tunnel-check          authenticate the latest published tunnel address
   avs mcp                   expose AVS tools over MCP stdio
@@ -187,19 +191,21 @@ fn main() -> ExitCode {
         "comments" => &[("new", false), ("page", true), ("json", false)],
         "clean" => &[("days", true), ("dry-run", false)],
         "restart" => &[("check", false), ("no-compact", false), ("force", false)],
-        "outbox" | "clear" | "pair" | "status" | "serve" => &[],
+        "outbox" | "clear" | "pair" | "devices" | "reload" | "revoke" | "status" | "serve" => &[],
         _ => return usage_error(&format!("argument cmd: invalid choice: '{cmd}'")),
     };
     let a = match Args::parse(rest, spec) {
         Ok(a) => a,
         Err(e) => return usage_error(&e),
     };
-    let takes_positionals = matches!(cmd.as_str(), "send" | "show" | "view");
+    let takes_positionals = matches!(cmd.as_str(), "send" | "show" | "view" | "pair" | "revoke" | "reload" | "restart");
     if !takes_positionals && !a.pos.is_empty() {
         return usage_error(&format!("unrecognized arguments: {}", a.pos.join(" ")));
     }
-    let cfg = store::load_config(true);
-    let root = store::root_of(&cfg);
+    // A reload must never rewrite a malformed or partially edited config with defaults.
+    let live = cmd == "reload" || (cmd == "restart" && !a.pos.is_empty());
+    let cfg = store::load_config(!live);
+    let root = if live { PathBuf::new() } else { store::root_of(&cfg) };
     match run(&cmd, &a, &cfg, &root) {
         Ok(code) => code,
         Err(e) => fail(e),
@@ -333,9 +339,16 @@ fn run(cmd: &str, a: &Args, cfg: &Config, root: &Path) -> Result<ExitCode, Strin
             println!("cleared");
         }
         "pair" => {
-            let link = store::pairing_link(cfg)?;
+            if a.pos.len() > 1 { return Err("Usage: avs pair [NAME]".into()); }
+            let name = a.pos.first().cloned().unwrap_or_else(|| format!("device-{}", store::token_urlsafe::<6>()));
+            let link = serve::control::request(&format!("pair {name}"))?;
+            println!("Device: {name}");
             if store::which("qrencode").is_some() {
-                let _ = std::process::Command::new("qrencode").args(["-t", "ansiutf8", &link]).status();
+                use std::io::Write;
+                if let Ok(mut child) = std::process::Command::new("qrencode").args(["-t", "ansiutf8"]).stdin(std::process::Stdio::piped()).spawn() {
+                    if let Some(mut input) = child.stdin.take() { let _ = input.write_all(link.as_bytes()); }
+                    let _ = child.wait();
+                }
             }
             println!("\nScan this in the AVS app. Link: {link} \nKeep it private: it is the key to your files.");
         }
@@ -350,16 +363,27 @@ fn run(cmd: &str, a: &Args, cfg: &Config, root: &Path) -> Result<ExitCode, Strin
             );
             println!(
                 "phone connects: {}",
-                if cfg.flag("tunnel_only") {
-                    "through the https tunnel only (the home network is closed)"
-                } else {
-                    "on the home network first (plain http, not encrypted), else through the https tunnel"
+                match (!cfg.flag("tunnel_only") && !cfg.flag("loopback_only") && cfg.flag("tls_port"), cfg.flag("relay")) {
+                    (true, true) => "LAN TLS for AVS Code or the HTTPS tunnel (HTTP is local only)",
+                    (true, false) => "LAN TLS for AVS Code only",
+                    (false, true) => "through the HTTPS tunnel only",
+                    (false, false) => "no remote listener",
                 }
             );
             println!(
                 "alerts: {}",
                 if cfg.flag("push_endpoint") { "through UnifiedPush (the ntfy app on the phone)" } else { "through the ntfy topic (the app's own listener)" }
             );
+        }
+        "devices" => println!("{}", serve::control::request("devices")?),
+        "revoke" if a.pos.len() == 1 => println!("{}", serve::control::request(&format!("revoke {}", a.pos[0]))?),
+        "reload" if a.pos == ["config"] => println!("{}", serve::control::request("config")?),
+        "revoke" | "reload" => return Err("Use avs revoke NAME or avs reload config".into()),
+        "restart" if !a.pos.is_empty() => {
+            if a.pos.len() != 1 || !a.values.is_empty() || !matches!(a.pos[0].as_str(), "network" | "tunnel" | "codex" | "claude") {
+                return Err("Usage: avs restart network|tunnel|codex|claude".into())
+            }
+            println!("{}", serve::control::request(&a.pos[0])?);
         }
         "restart" => {
             let n = ["check", "no-compact", "force"].iter().filter(|k| a.has(k)).count();

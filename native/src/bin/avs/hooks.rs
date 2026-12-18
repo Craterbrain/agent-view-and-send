@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::time::{Duration, Instant};
 
 fn local(cfg: &store::Config) -> (String, String) {
-    (format!("http://127.0.0.1:{}", cfg.port()), cfg.token().to_string())
+    (format!("http://127.0.0.1:{}", cfg.port()), super::serve::devices::local_token(cfg))
 }
 
 async fn call(base: &str, token: &str, method: &str, path: &str, body: Option<&Value>, secs: u64) -> Option<Value> {

@@ -449,3 +449,27 @@ pub fn text(b: &Map<String, Value>, k: &str) -> String {
         Some(v) => v.to_string(),
     }
 }
+
+impl Codex {
+    pub async fn restart_idle(self: &Rc<Self>) -> Result<(), String> {
+        if self.running() {
+            let mut cursor = Value::Null;
+            loop {
+                let page = self.call("thread/loaded/list", json!({"cursor":cursor})).await.map_err(|e| e.message())?;
+                for id in page["data"].as_array().ok_or("Missing loaded threads")? {
+                    let r = self.call("thread/read", json!({"threadId":id,"includeTurns":false})).await.map_err(|e| e.message())?;
+                    if r["thread"]["status"]["type"] != "idle" {
+                        return Err("Codex has a non-idle thread. Wait for it to finish.".into());
+                    }
+                }
+                cursor = page["nextCursor"].clone();
+                if !store::truthy(Some(&cursor)) { break; }
+            }
+            if !self.pending_asks().is_empty() || !self.state.borrow().pending.is_empty() {
+                return Err("Codex has outstanding requests".into());
+            }
+            self.close().await;
+        }
+        self.ensure().await.map_err(|e| e.message())
+    }
+}

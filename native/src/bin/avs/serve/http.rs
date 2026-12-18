@@ -13,6 +13,7 @@ pub type Body = UnsyncBoxBody<Bytes, io::Error>;
 pub type Resp = Response<Body>;
 
 pub struct Req {
+    pub connection: std::rc::Rc<super::Connection>,
     pub method: Method,
     pub path: String,
     pub raw_query: String,
@@ -24,11 +25,11 @@ pub struct Req {
 }
 
 impl Req {
-    pub fn new(r: Request<Incoming>, peer: IpAddr, secure: bool) -> Option<Req> {
+    pub fn new(r: Request<Incoming>, peer: IpAddr, secure: bool, connection: std::rc::Rc<super::Connection>) -> Option<Req> {
         let path = percent_encoding::percent_decode_str(r.uri().path()).decode_utf8().ok()?.into_owned();
         let raw_query = r.uri().query().unwrap_or("").to_string();
         let query = form_urlencoded::parse(raw_query.as_bytes()).into_owned().collect();
-        Some(Req { method: r.method().clone(), path, raw_query, query, headers: r.headers().clone(), peer, secure, inner: Some(r) })
+        Some(Req { connection, method: r.method().clone(), path, raw_query, query, headers: r.headers().clone(), peer, secure, inner: Some(r) })
     }
     pub fn q(&self, k: &str) -> Option<&str> {
         self.query.iter().find(|(a, _)| a == k).map(|(_, v)| v.as_str())
@@ -269,7 +270,9 @@ where
         return error(400, "WebSocket expected");
     }
     let inner = req.take();
+    let connection = req.connection.clone();
     tokio::task::spawn_local(async move {
+        let _connection = connection;
         if let Ok(up) = hyper::upgrade::on(inner).await {
             let ws = tokio_tungstenite::WebSocketStream::from_raw_socket(
                 hyper_util::rt::TokioIo::new(up),

@@ -196,14 +196,14 @@ fn pairing_link_and_tunnel_only() {
     let e = Env::new(json!({"relay": true, "tls_port": 8788, "token": "tok", "topic": "avs-t"}));
     let out = e.ok(&["pair"]);
     let link = out.lines().find(|l| l.contains("avs://pair?")).unwrap();
-    assert!(link.contains("token=tok") && link.contains("lan=http") && link.contains("lans=https") && link.contains("fp=") && link.contains("topic=avs-t"));
+    assert!(link.contains("seed=") && !link.contains("token=") && !link.contains("lan=http") && link.contains("lans=https") && link.contains("fp=") && link.contains("topic=avs-t"));
     let closed = Env::new(json!({"relay": true, "tunnel_only": true, "token": "tok", "topic": "avs-t"}));
     let out = closed.ok(&["pair"]);
     assert!(!out.contains("lan=") && out.contains("topic=avs-t"));
     let nowhere = Env::new(json!({"relay": false, "tunnel_only": true}));
     assert_eq!(nowhere.avs(&["pair"]).status.code(), Some(1)); // no tunnel and no home network: nothing to pair with
-    assert!(e.ok(&["status"]).contains("on the home network first"));
-    assert!(closed.ok(&["status"]).contains("through the https tunnel only"));
+    assert!(e.ok(&["status"]).contains("LAN TLS"));
+    assert!(closed.ok(&["status"]).contains("through the HTTPS tunnel only"));
 }
 
 #[test]

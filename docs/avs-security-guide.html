@@ -1,7 +1,5 @@
 <!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>AVS security</title>
 <style>html{color-scheme:dark;background:#10161e;color:#edf3fa}body{--foreground:#edf3fa;--background:#10161e;--viz-series-1:#53ded1;--viz-series-2:#ffb75c;font:16px/1.5 system-ui;max-width:760px;margin:auto;padding:18px}h1{font-size:25px}h2{font-size:19px}p{margin:8px 0}</style>
-<div style="color:#ffb75c;font-weight:600">Development preview</div>
-<p>The public build still uses a shared token and allows HTTP on the LAN by default. The diagram and device commands below describe the updated build.</p>
 <h1>How AVS protects access to your PC</h1>
 <p>Protect the pairing QR like a password. Each new pairing gets its own secret. Devices paired with the same QR share access. Anyone with a copy can access your PC until you revoke it.</p>
 <div id="avs-flow">
@@ -22,7 +20,7 @@
 <div class="text-small" style="margin-bottom:6px">Phone connection paths</div>
 <div class="routes">
 <div class="node"><strong>AVS Code · LAN</strong><small>Pinned TLS · 8788</small><small>When paired for TLS, the phone verifies the PC key and encrypts traffic.</small></div>
-<div class="node warn"><strong>Cloudflare tunnel</strong><small>HTTPS ends at Cloudflare</small><small>The relay can read the daily access key and ordinary terminal traffic.</small></div>
+<div class="node warn"><strong>Cloudflare tunnel</strong><small>HTTPS ends at Cloudflare</small><small>The relay can read the current access key and ordinary terminal traffic.</small></div>
 </div>
 <svg class="arrow"><use href="#avs-down"/></svg>
 <div class="node gate"><strong>PC · Is the connecting address allowed?</strong><small>Private networks or local connections, including the tunnel agent</small><small>Outside the list → connection dropped</small></div>
@@ -38,7 +36,7 @@
 <h2>What unlocks a session</h2>
 <p>The PC and phone independently derive the same access key at midnight UTC. A two-minute overlap covers clock differences. A phone can skip days offline and still reconnect. AVS checks the key on HTTP requests and WebSocket connections. Keep view links private because they can contain the current key.</p>
 <h2>How to remove a lost phone</h2>
-<p>Run <code>avs devices</code> to see names. Use <code>avs revoke phone</code> for a device named phone. AVS closes its connections and rejects its credentials. Devices paired separately keep working.</p>
+<p>Run <code>avs devices</code> to see names. Use <code>avs revoke phone</code> for a device named phone. AVS closes connections using that credential. Devices paired separately keep working. Revocation cannot erase downloaded files or undo commands already sent.</p>
 <h2>Upgrading old pairings</h2>
 <p>Pairings made before the upgrade use the static <code>legacy</code> key. Run <code>avs pair phone</code> and pair each app on that phone. Use a different name for each additional device. Once every app reconnects with a new key, run <code>avs revoke legacy</code>.</p>
 <h2>When a command needs sudo</h2>

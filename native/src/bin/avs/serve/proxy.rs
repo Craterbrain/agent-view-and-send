@@ -185,7 +185,7 @@ fn query_without_t(req: &Req) -> String {
 /// A page or dashboard running on this PC (e.g. http://localhost:8090), fetched here and handed on.
 pub async fn passthrough(app: &Shared, req: &Req, tok: &str, port: &str, path: &str) -> Resp {
     let Ok(port) = port.parse::<i64>() else { return error(422, "The port must be a number") };
-    if port == app.cfg.port() as i64 || !(1..=65535).contains(&port) {
+    if port == app.cfg.borrow().port() as i64 || !(1..=65535).contains(&port) {
         return error(400, "That port cannot be shown.");
     }
     let mut fwd = vec![];
@@ -373,7 +373,7 @@ pub fn opencode_socket(app: &Shared, req: &mut Req, path: &str) -> Resp {
 pub fn opencode_stream(app: &Shared, req: &mut Req, path: &str) -> Resp {
     let target = files::opencode_target(app);
     let q = query_without_t(req);
-    let directory = req.q("directory").map(str::to_string).unwrap_or_else(|| app.cfg.str("opencode_directory").to_string());
+    let directory = req.q("directory").map(str::to_string).unwrap_or_else(|| app.cfg.borrow().str("opencode_directory").to_string());
     let path = path.to_string();
     http::upgrade(req, move |mut ws| async move {
         let Some((base, auth, _)) = target.filter(|_| path.ends_with("event")) else {

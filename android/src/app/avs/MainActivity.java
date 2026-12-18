@@ -290,7 +290,7 @@ public class MainActivity extends Activity implements ViewPane.Host, FilesPane.H
     }
     @Override public void refresh() { refresh(false); }
 
-    private String token() { return prefs.getString("token", ""); }
+    private String token() { return app.avs.shared.PairedPing.access(prefs.getString("token", "")); }
 
     // ---- lifecycle ---------------------------------------------------------------------------------------------------------
     @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); setIntent(i); handle(i); }
@@ -354,8 +354,12 @@ public class MainActivity extends Activity implements ViewPane.Host, FilesPane.H
     private boolean pair(String link) {
         Uri x;
         try { x = Uri.parse(link); } catch (Exception e) { return false; }
-        if (!"avs".equals(x.getScheme()) || x.getQueryParameter("token") == null) return false;
-        prefs.edit().putString("token", x.getQueryParameter("token")).putString("lan", nz(x.getQueryParameter("lan")))
+        if (!"avs".equals(x.getScheme())) return false;
+        String seed = x.getQueryParameter("seed");
+        String credential = x.getQueryParameter("token");
+        if (seed != null && seed.matches("[A-Za-z0-9_-]{43}")) credential = "seed:" + seed;
+        else if (seed != null || credential == null || credential.isEmpty() || credential.startsWith("seed:")) return false;
+        prefs.edit().putString("token", credential).putString("lan", nz(x.getQueryParameter("lan")))
             .putString("topic", nz(x.getQueryParameter("topic"))).putString("ntfy", nz(x.getQueryParameter("ntfy"))).apply();
         base = "";
         showMode();
@@ -419,7 +423,7 @@ public class MainActivity extends Activity implements ViewPane.Host, FilesPane.H
     private boolean ping(String url, int ms) {
         try {
             HttpURLConnection c = (HttpURLConnection) new URL(url + "/api/ping").openConnection();
-            return app.avs.shared.PairedPing.check(c, prefs.getString("token", ""), ms);
+            return app.avs.shared.PairedPing.check(c, app.avs.shared.PairedPing.access(prefs.getString("token", "")), ms);
         } catch (Exception e) { return false; }
     }
 

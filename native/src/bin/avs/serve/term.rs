@@ -1464,7 +1464,7 @@ pub async fn route(app: &Shared, req: &mut Req, seg: &[&str], m: &Method) -> Res
     let post = m == Method::POST;
     match seg {
         [] if get => json(json!({"build": host.build(), "kinds": host.allowed_kinds(), "sessions": host.listing(),
-                                 "directory": if app.cfg.str("claude_directory").is_empty() { store::home().to_string_lossy().into_owned() } else { app.cfg.str("claude_directory").to_string() }})),
+                                 "directory": if app.cfg.borrow().str("claude_directory").is_empty() { store::home().to_string_lossy().into_owned() } else { app.cfg.borrow().str("claude_directory").to_string() }})),
         ["new"] if post => {
             let b = match req.object().await {
                 Ok(b) => b,

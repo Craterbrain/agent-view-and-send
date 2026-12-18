@@ -1,4 +1,5 @@
 package app.avs;
+import app.avs.shared.PairedPing;
 
 import android.app.BroadcastOptions;
 import android.app.PendingIntent;
@@ -85,11 +86,11 @@ final class Push {
     static void syncAsync(Context c) {
         final Context app = c.getApplicationContext();
         SharedPreferences p = prefs(app);
-        if (p.getString("endpoint", "").isEmpty() || p.getBoolean("endpointSent", false) || p.getString("token", "").isEmpty()) return;
+        if (p.getString("endpoint", "").isEmpty() || p.getBoolean("endpointSent", false) || PairedPing.access(p.getString("token", "")).isEmpty()) return;
         new Thread(() -> {
             String where = reach(p);
             if (where.isEmpty()) return;
-            if (post(where, p.getString("token", ""), p.getString("endpoint", ""))) {
+            if (post(where, PairedPing.access(p.getString("token", "")), p.getString("endpoint", ""))) {
                 p.edit().putBoolean("endpointSent", true).apply();
                 try { app.stopService(new Intent(app, ListenService.class)); } catch (Exception ignored) { }
             }
@@ -99,7 +100,7 @@ final class Push {
     /** Tell the PC to go back to the ntfy topic (the push address stopped working). */
     static void forgetAsync(Context c) {
         final SharedPreferences p = prefs(c);
-        final String token = p.getString("token", "");
+        final String token = PairedPing.access(p.getString("token", ""));
         p.edit().remove("endpoint").putBoolean("endpointSent", false).apply();
         new Thread(() -> { String where = reach(p); if (!where.isEmpty()) post(where, token, ""); }).start();
     }
@@ -124,7 +125,7 @@ final class Push {
     /** The PC's address: the home network first, then the relay address that was last posted to the ntfy topic. */
     private static String reach(SharedPreferences p) {
         String lan = p.getString("lan", "");
-        if (!lan.isEmpty() && ping(lan, 1500, p.getString("token", ""))) return lan;
+        if (!lan.isEmpty() && ping(lan, 1500, PairedPing.access(p.getString("token", "")))) return lan;
         String ntfy = p.getString("ntfy", ""), topic = p.getString("topic", "");
         if (ntfy.isEmpty() || topic.isEmpty()) return "";
         try {
@@ -137,7 +138,7 @@ final class Push {
                     if (m.find()) last = m.group(1);
                 }
             }
-            return !last.isEmpty() && ping(last, 8000, p.getString("token", "")) ? last : "";
+            return !last.isEmpty() && ping(last, 8000, PairedPing.access(p.getString("token", ""))) ? last : "";
         } catch (Exception e) { return ""; }
     }
 }

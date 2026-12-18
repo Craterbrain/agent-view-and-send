@@ -55,6 +55,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{"id":\([0-9]*\),.*/\1/p')
   case "$line" in
     *'"method":"initialize"'*) echo "{\"id\":$id,\"result\":{}}" ;;
+    *'"method":"thread/loaded/list"'*) echo "{\"id\":$id,\"result\":{\"data\":[]}}" ;;
     *'"method":"thread/list"'*) echo "{\"id\":$id,\"result\":{\"data\":[{\"id\":\"t1\",\"name\":\"Fake thread\",\"cwd\":\"/x\",\"updatedAt\":$(date +%s),\"status\":{\"type\":\"idle\"}},{\"id\":\"t2\",\"ephemeral\":true}]}}" ;;
     *'"method":"turn/start"'*)
       echo "{\"id\":\"ask-1\",\"method\":\"item/tool/requestUserInput\",\"params\":{\"threadId\":\"t1\"}}"
@@ -131,6 +132,11 @@ impl Daemon {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+    fn cli(&self, args:&[&str]) -> std::process::Output {
+        Command::new(env!("CARGO_BIN_EXE_avs")).args(args)
+            .env("AVS_CONFIG",self.dir.path().join("config.json"))
+            .env("HOME",self.home()).output().unwrap()
     }
     fn home(&self) -> PathBuf {
         self.dir.path().join("home")
@@ -315,10 +321,12 @@ async fn claude_chats_run_list_and_ask() {
     let mine = listed["sessions"].as_array().unwrap().iter().find(|s| s["id"] == sid.as_str()).unwrap().clone();
     assert_eq!((mine["title"].as_str(), mine["live"]["running"].as_bool()), (Some("hi there"), Some(true)));
     assert_eq!(d.get(&format!("/api/cc/items/{sid}?after=1")).await["items"][0]["kind"], "text");
+    assert!(d.cli(&["restart","claude"]).status.success());
     // a permission question from the running chat, answered on the phone
     let (status, _) = d.post("/api/cc/send", json!({"text": "ask", "sid": sid})).await;
     assert_eq!(status, 200);
     let ask = until(&mut cc, |v| v["t"] == "ask").await;
+    assert!(!d.cli(&["restart","claude"]).status.success());
     assert_eq!((ask["id"].as_str(), ask["tool"].as_str()), (Some("q1"), Some("Bash")));
     assert_eq!(d.post("/api/cc/answer", json!({"id": "q1", "allow": true})).await.0, 200);
     assert_eq!(until(&mut cc, |v| v["t"] == "resolved").await["id"], "q1");
@@ -340,6 +348,7 @@ async fn codex_relays_calls_and_holds_questions() {
     let threads = d.get("/api/codex/threads").await;
     assert_eq!(threads["threads"].as_array().unwrap().len(), 1);
     assert_eq!(threads["threads"][0]["title"], "Fake thread");
+    assert!(d.cli(&["restart","codex"]).status.success());
     let mut ws = d.ws("/codex-ws").await;
     assert_eq!(until(&mut ws, |v| v["method"] == "avs/status").await["params"]["running"], true);
     ws.send(Message::text(json!({"id": 7, "method": "turn/start", "params": {"threadId": "t1"}}).to_string())).await.unwrap();
@@ -347,6 +356,7 @@ async fn codex_relays_calls_and_holds_questions() {
     assert_eq!((ask["ask"].as_str(), ask["method"].as_str()), (Some("ask-1"), Some("item/tool/requestUserInput")));
     until(&mut ws, |v| v["id"] == 7).await; // the reply comes before the notice that follows the auto-approval
     assert_eq!(until(&mut ws, |v| v["method"] == "item/auto").await["params"]["got"], "acceptForSession");
+    assert!(!d.cli(&["restart","codex"]).status.success());
     // a phone that connects later is asked again
     let mut later = d.ws("/codex-ws").await;
     until(&mut later, |v| v["ask"] == "ask-1").await;
@@ -525,4 +535,60 @@ async fn sudo_over_the_sealed_channel_with_the_android_code() {
     screen(&mut ws, &mut got, "RIGHT-PW").await;
     assert!(!String::from_utf8_lossy(&got).contains("hunter2"));
     eprintln!("sealed channel checked end to end");
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn daily_credentials_and_partial_restart() {
+    use base64::{Engine,engine::general_purpose::URL_SAFE_NO_PAD};
+    use hmac::{Hmac,Mac};
+    let mut d = Daemon::start(json!({"loopback_only":false,"allow":["127.0.0.1/32"],"lan_host":"127.0.0.1"}));
+    let pair = |name:&str| {
+        let output = d.cli(&["pair",name]);
+        assert!(output.status.success());
+        let text=String::from_utf8(output.stdout).unwrap();
+        let seed=text.split("avs://pair?seed=").nth(1).unwrap().split('&').next().unwrap();
+        let mut mac=Hmac::<sha2::Sha256>::new_from_slice(seed.as_bytes()).unwrap();
+        mac.update(format!("avs/access/v1/{}",avs_chat::store::now() as u64/86400).as_bytes());
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    };
+    let (a,b)=(pair("phone"),pair("tablet"));
+    assert_ne!(a,b);
+    assert!(!d.cli(&["pair","phone"]).status.success());
+    let url=d.url("/api/state");
+    async fn state(url:&str,key:&str)->Option<Value>{
+        avs_chat::net::fetch("GET",url,&[("Cookie",&format!("avs={key}"))],vec![],Duration::from_secs(3)).await.ok()?.json()
+    }
+    std::fs::write(d.root().join("state.json"), json!({"kind":"file","path":"index.html"}).to_string()).unwrap();
+    let v=state(&url,&a).await.unwrap();
+    assert_eq!(v["view"]["src"],format!("/v/{a}/index.html"));
+    let mut req=format!("ws://127.0.0.1:{}/codex-ws",d.port).into_client_request().unwrap();
+    req.headers_mut().insert("cookie",format!("avs={a}").parse().unwrap());
+    let tcp=tokio::net::TcpStream::connect(("127.0.0.1",d.port)).await.unwrap();
+    let mut ws=tokio_tungstenite::client_async(req,tcp).await.unwrap().0;
+    until(&mut ws,|v|v["method"]=="avs/status").await;
+    for args in [["restart","network"],["reload","config"],["restart","tunnel"],["revoke","legacy"]]{
+        assert!(d.cli(&args).status.success(),"{args:?}");
+    }
+    let config = d.dir.path().join("config.json");
+    let original = std::fs::read(&config).unwrap();
+    std::fs::write(&config, b"{").unwrap();
+    assert!(!d.cli(&["reload", "config"]).status.success());
+    assert_eq!(std::fs::read(&config).unwrap(), b"{");
+    let occupied=std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let mut settings: Value=serde_json::from_slice(&original).unwrap();
+    settings["tls_port"]=json!(occupied.local_addr().unwrap().port());
+    std::fs::write(&config,settings.to_string()).unwrap();
+    assert!(!d.cli(&["restart","network"]).status.success());
+    assert!(std::net::TcpStream::connect(("127.0.0.1",d.tls)).is_ok());
+    std::fs::write(&config,original).unwrap();
+    assert!(state(&url,TOKEN).await.is_none());
+    assert!(state(&url,&a).await.is_some());
+    assert!(d.cli(&["revoke","phone"]).status.success());
+    assert!(matches!(tokio::time::timeout(Duration::from_secs(3),ws.next()).await,Ok(None|Some(Err(_)))));
+    assert!(state(&url,&a).await.is_none());
+    assert!(state(&url,&b).await.is_some());
+    d.restart();
+    assert!(state(&url,&a).await.is_none());
+    assert!(state(&url,TOKEN).await.is_none());
+    assert!(state(&url,&b).await.is_some());
 }

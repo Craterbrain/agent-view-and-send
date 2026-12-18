@@ -110,7 +110,7 @@ final class TermConn {
                 String base = net.find();
                 if (base.isEmpty()) throw new java.io.IOException(net.keyChanged ? "This is not your paired PC (its key changed). Pair again." : "Cannot reach your PC");
                 javax.net.ssl.SSLSocketFactory pin = net.factoryFor(base);
-                w = new Ws(base, "/term-ws/" + id, "avs=" + net.prefs.getString("token", ""), 15000, pin);
+                w = new Ws(base, "/term-ws/" + id, "avs=" + app.avs.shared.PairedPing.access(net.prefs.getString("token", "")), 15000, pin);
                 final Ws current = w;
                 final String fp = net.prefs.getString("fp", "");
                 SudoChannel offer = null, verified = null;

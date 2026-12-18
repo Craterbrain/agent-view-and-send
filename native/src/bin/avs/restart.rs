@@ -81,7 +81,7 @@ async fn recv(ws: &mut Ws, limit: Duration) -> R<Value> {
 impl Local {
     pub fn new(cfg: &store::Config) -> Self {
         let claude = store::which(if cfg.str("claude").is_empty() { "claude" } else { cfg.str("claude") }).is_some();
-        Local { port: cfg.port(), token: cfg.token().to_string(), claude }
+        Local { port: cfg.port(), token: super::serve::devices::local_token(cfg), claude }
     }
 
     async fn call(&self, method: &str, path: &str, body: Option<Value>, secs: u64) -> R<Value> {

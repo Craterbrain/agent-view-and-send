@@ -47,13 +47,17 @@ final class Net {
         return o.toByteArray();
     }
 
-    boolean paired() { return !prefs.getString("token", "").isEmpty(); }
+    boolean paired() { return !app.avs.shared.PairedPing.access(prefs.getString("token", "")).isEmpty(); }
 
     boolean pair(String link) {
         Uri u;
         try { u = Uri.parse(link.trim()); } catch (Exception e) { return false; }
-        if (!"avs".equals(u.getScheme()) || u.getQueryParameter("token") == null) return false;
-        prefs.edit().putString("token", u.getQueryParameter("token")).putString("lan", nz(u.getQueryParameter("lan")))
+        if (!"avs".equals(u.getScheme())) return false;
+        String seed = u.getQueryParameter("seed");
+        String credential = u.getQueryParameter("token");
+        if (seed != null && seed.matches("[A-Za-z0-9_-]{43}")) credential = "seed:" + seed;
+        else if (seed != null || credential == null || credential.isEmpty() || credential.startsWith("seed:")) return false;
+        prefs.edit().putString("token", credential).putString("lan", nz(u.getQueryParameter("lan")))
             .putString("lans", nz(u.getQueryParameter("lans"))).putString("fp", nz(u.getQueryParameter("fp")))
             .putString("topic", nz(u.getQueryParameter("topic"))).putString("ntfy", nz(u.getQueryParameter("ntfy"))).apply();
         base = "";
@@ -144,7 +148,7 @@ final class Net {
     private boolean ping(String url, int ms) {
         try {
             HttpURLConnection c = connect(url + "/api/ping");
-            return app.avs.shared.PairedPing.check(c, prefs.getString("token", ""), ms);
+            return app.avs.shared.PairedPing.check(c, app.avs.shared.PairedPing.access(prefs.getString("token", "")), ms);
         } catch (Exception e) { return false; }
     }
 
@@ -172,7 +176,7 @@ final class Net {
         HttpURLConnection c = connect(b + path);
         c.setConnectTimeout(8000);
         c.setReadTimeout(readMs);
-        c.setRequestProperty("Cookie", "avs=" + prefs.getString("token", ""));
+        c.setRequestProperty("Cookie", "avs=" + app.avs.shared.PairedPing.access(prefs.getString("token", "")));
         return c;
     }
 
@@ -271,7 +275,7 @@ final class Net {
         if (!b.startsWith("https:") || factoryFor(b) != null) return false;
         Ws socket;
         try {
-            socket = new Ws(b, "/cc-ws", "avs=" + prefs.getString("token", ""), 15000, null);
+            socket = new Ws(b, "/cc-ws", "avs=" + app.avs.shared.PairedPing.access(prefs.getString("token", "")), 15000, null);
         } catch (java.io.IOException e) {
             // Older daemons have only the HTTP event stream.
             if (String.valueOf(e.getMessage()).matches(".*HTTP/1[.]1 (403|404) .*")) return false;
