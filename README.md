@@ -9,13 +9,13 @@ Lets an AI agent running on your PC **show you things on your Android phone** (a
 - **AVS Code** (a second, native app): Claude Code and Codex chats, real terminals on the PC, and Claude's permission prompts and questions, all from the phone.
 
 ```
-Android app (WebView shell) ──► home Wi-Fi: http://PC:8787
-                            └─► anywhere: Cloudflare quick tunnel (cloudflared, no account)
+AVS Code                    ──► home Wi-Fi: pinned TLS on port 8788
+Both Android apps           ──► anywhere: Cloudflare quick tunnel (cloudflared, no account)
                                 the tunnel address is posted to a secret ntfy topic that the phone reads
 PC:  avs.service (Rust, Tokio and Hyper)  +  `avs` command for the agent  +  ~/AVS/{outbox,inbox,view}
 ```
 
-[Current security precautions](#safety) · [Device security diagram and guide](#device-security-preview)
+[Current security precautions](#safety) · [Device security diagram and guide](#device-security)
 
 ## Requirements
 - A Linux PC with a current stable [Rust toolchain](https://rustup.rs), a C compiler, make and OpenSSL. The daemon uses pidfds and `close_range` (Linux 5.11+).
@@ -35,15 +35,19 @@ ln -s "$PWD/avs.sh" ~/.local/bin/avs
 mkdir -p ~/.config/systemd/user && sed "s|@DIR@|$PWD|g" contrib/avs.service > ~/.config/systemd/user/avs.service
 systemctl --user daemon-reload && systemctl --user enable --now avs
 systemctl --user status avs           # running? (journalctl --user -u avs shows why if not)
-avs pair                               # prints the pairing QR and avs://pair?… link (it is the key to your files; keep it private)
+avs pair phone                         # create a private QR and link for this phone
 ```
-The first start writes `~/.config/avs/config.json` (mode 600) with a fresh token; see `native/src/store.rs` for defaults. For the home-Wi-Fi path
-allow the ports once, for example `sudo ufw allow from 192.168.0.0/16 to any port 8787,8788 proto tcp` (8788 is AVS Code's encrypted port; the tunnel needs
-neither). After pulling a new version, rebuild the binary and run `avs restart`.
+The first start creates `~/.config/avs/config.json` and a private device registry, `~/.config/avs/config.devices.json`. To use AVS Code directly on your LAN, allow TCP port 8788 from your own subnet. Port 8787 is restricted to loopback. The tunnel requires no inbound firewall rule. The View and Files app needs the Cloudflare tunnel even at home.
 
 ### Upgrading an existing installation
 
-Rebuild the binary, regenerate the systemd user unit with the `sed` command above, then run `systemctl --user daemon-reload` and `avs restart`. Check for old overrides with `systemctl --user cat avs`. The effective command should end in `native/target/release/avs serve`. Keep your existing config, pairing and data. Update external Claude hooks to the command below. The old virtual environment and shared AVS library can be removed once the new service is healthy.
+Rebuild the binary, regenerate the systemd user unit with the `sed` command above, then run `systemctl --user daemon-reload` and `avs restart`. Check for old overrides with `systemctl --user cat avs`. The effective command should end in `native/target/release/avs serve`. Keep your existing config and data. Update external Claude hooks to the command below. The old virtual environment and shared AVS library can be removed once the new service is healthy.
+
+Update the Android apps to AVS 2.1 and AVS Code 0.8.1 or later. Existing installations keep a static credential called `legacy` so you can migrate one device at a time. Fresh installations start with legacy access disabled.
+
+1. Run `avs pair phone` on the PC. Open the private link in each app that should share this credential.
+2. Use a fresh name for each additional device or app you want to revoke independently. For example, run `avs pair tablet`. Names are labels and grant the same permissions.
+3. Run `avs devices` to list issued credentials. Confirm every app reconnects with its new pairing before running `avs revoke legacy`. This disconnects all remaining copies of the old shared key.
 
 For an MCP client, configure the absolute path to `avs.sh` as the executable with `["mcp"]` as its arguments. This provides send, show, html, inbox, comments, wait, status and clear over stdio.
 
@@ -69,7 +73,7 @@ To build the app yourself, run the same fetch, then `code-app/build.sh` and `adb
 
 `fetch-libghostty.sh` uses curl and jq to download prebuilt libghostty-vt from GitHub releases; `code-app/tools/build-libghostty.sh` builds it from Ghostty's signed source instead
 (needs zig and minisign). The PC copy in `code-app/native/pc/` lets AVS keep a mirror of each terminal screen, so a phone that reconnects sees the screen as it
-was; restart AVS after fetching it. Pair AVS Code with the same `avs pair` link.
+was; restart AVS after fetching it. Reuse the phone’s link for shared revocation or run `avs pair phone-code` for independent access.
 
 To answer Claude Code's permission prompts and `AskUserQuestion` questions from the phone, for Claude sessions you start yourself, add the hook to
 `~/.claude/settings.json` (sessions AVS starts get it automatically):
@@ -137,7 +141,7 @@ through the tunnel.
 - **Claude** chats run the `claude` CLI on the PC (`"claude"` in the config if it is not on the PATH; new chats start in `"claude_directory"`, default the home
   folder). Replies stream in, tool steps fold into one line, and permission prompts and questions appear as cards above the composer with the choices to tap.
   Chats from your own Claude sessions on the PC show up too, read from their transcripts.
-- **Codex** chats work as in the Codex tab above.
+- **Codex** chats show a spinner while sending and working. It hides when Codex needs your answer.
 - **Terminals**: the terminal button opens a real shell, `claude` or `codex` in a terminal on the PC (up to `"terminal": {"max": 8}` at once). They keep running
   while the phone is away and reconnect where they were; one shared shell is always a tap away. A terminal with no phone attached is closed after eight hours, and
   one whose program has exited after ten minutes.
@@ -150,6 +154,12 @@ Claude chats mid-turn, unanswered questions and live terminals. If an agent runs
 that chat before restarting unless it is unchanged since the last successful compaction. A separate unit then checks the new process answers (`journalctl --user -u avs-guarded-restart -f`).
 
 ```
+avs restart network        # reload TLS, LAN listeners and address rules
+avs restart tunnel         # replace the tunnel worker and publish the new address
+avs restart codex          # restart the managed Codex server when idle
+avs restart claude         # restart idle managed Claude chats, leaving terminals alone
+avs reload config          # apply live settings and list pending changes
+
 avs restart --check        # list what would block a restart; changes nothing
 avs restart                # restart when nothing is blocked
 avs restart --no-compact   # keep the checks, skip compacting the requesting chat
@@ -159,21 +169,12 @@ avs restart --force        # skip checks and compaction; can interrupt other ses
 ## Safety
 AVS gives a paired phone access to a folder on your PC and lets an agent put pages in front of you, so read this before you use it.
 
-- **The token is the key.** Everything needs the access token (192-bit, generated on first run, in `~/.config/avs/config.json`, mode 600). The pairing link and QR
-  code contain it: treat them like a password. The tunnel address is public but useless without the token.
-- **Who can connect.** Direct connections are limited to this PC and private home-network addresses (`allow` in the config). Away from home, traffic arrives through
-  the tunnel from this machine, so the token is the only guard there.
-- **Encryption in the AVS (WebView) app: not end to end, and not on the home network.** The access token is a password, not an encryption key; it does not encrypt anything. On the home
-  network the phone talks to the PC over plain `http://`, which is **not encrypted**: anyone on the same Wi-Fi who can capture traffic can read it, including the token.
-  Away from home the address is `https://…trycloudflare.com`, so the phone-to-Cloudflare leg is TLS, but Cloudflare ends the encryption and relays to your PC, so
-  Cloudflare can see what passes through, token included. For real end-to-end encryption put the PC and phone on something like WireGuard or Tailscale and serve HTTPS
-  yourself; AVS does not do that.
-- **AVS Code** connects at home over TLS to port 8788 and checks the PC's certificate against the fingerprint in the pairing link. Away from home it goes through
-  the tunnel like the other app, so Cloudflare sees that traffic, except sudo passwords, which are encrypted end to end.
-- **The chat tabs and terminals are full control of the PC.** Anyone holding the pairing link can run commands as you. Pair only your own phone.
-- **Tunnel only (opt-in).** If you would rather never use plain http, set `"tunnel_only": true` in `~/.config/avs/config.json`, restart the service and run `avs pair`
-  again. The PC then listens on itself only (nothing on the home network can connect), the pairing link carries no home-network address, and the phone always uses the
-  https tunnel. It needs cloudflared and `"relay": true`, is slower, and trusts Cloudflare as above. `avs status` says which mode is on. The default is unchanged.
+- **Protect the QR and link.** Each pairing creates a 256-bit secret. Every copy can derive the same daily access key. Paired users can run commands as your PC account, including commands that read credentials. Treat pairing as full access to the PC.
+- **Daily access keys.** Both sides use HMAC-SHA256 to derive a key for each UTC day, even after days offline. Keep clocks within two minutes. Signed discovery verifies the candidate address with a timestamp and a fresh random value. AVS rejects replayed proofs and separately checks credentials on HTTP requests and WebSocket upgrades.
+- **Lost device.** Run `avs revoke phone` for a pairing named `phone`. AVS rejects its keys and closes matching connections. Other pairings remain valid. Revocation cannot undo earlier commands, erase downloaded files or change the shared notification topic.
+- **Direct connections.** AVS Code uses pinned TLS on port 8788 by default. The daemon checks the connecting address against `allow`. Local hooks, restart checks and the tunnel agent use HTTP on `127.0.0.1:8787`.
+- **Tunnel traffic.** Both apps can use the HTTPS tunnel. Cloudflare terminates TLS and can read the current access key and ordinary traffic. AVS Code separately encrypts prompts and replies in its secure sudo sheet. Use that sheet for sudo passwords.
+- **Tunnel only.** To close LAN access, enable `"tunnel_only": true` and `"relay": true` in the config, then run `avs restart network` with the relay already running. If you also changed relay settings, run `avs restart tunnel` first.
 - **Only show pages you trust.** A page the agent shows runs in a sandboxed iframe with no cookies and no access to the app's API, but its address contains the token
   (that is how its relative links work). A malicious page's script could use that address to make GET requests through the pass-through to any port on this PC except
   AVS's own, and to read the ones you gave it with `--api`. Treat what you `avs show` as code you are running.
@@ -182,13 +183,9 @@ AVS gives a paired phone access to a folder on your PC and lets an agent put pag
   not file contents. The tunnel address is also posted to that topic.
 - **Not audited.** This is a personal tool shared as is. It has not had a security review. Run it on a machine and network where that is acceptable.
 
-## Device security preview
+## Device security
 
-The development build gives each pairing its own daily access key and limits plain HTTP to the PC. **The current public build still uses a shared token and allows plain HTTP on the LAN by default.** See [Safety](#safety) for the current settings.
-
-[Download the dark-mode guide](https://raw.githubusercontent.com/Craterbrain/agent-view-and-send/main/docs/avs-security-guide.html) and open it in a browser, or run `avs show docs/avs-security-guide.html` from a clone.
-
-![Development preview showing how AVS checks a phone’s daily access key over pinned LAN TLS or a Cloudflare tunnel, and how to revoke a pairing](docs/avs-security-guide.png)
+![How AVS checks a phone’s daily access key over pinned LAN TLS or a Cloudflare tunnel, and how to revoke a pairing](docs/avs-security-guide.png)
 
 ## Tests
 Build the release binary first, then run `cargo test --locked --manifest-path native/Cargo.toml`. Install Hugo for Markdown tests and a JDK for Android sudo interoperability tests. Run `code-app/tools/fetch-libghostty.sh` for terminal screen restoration coverage. See [the Rust guide](native/README.md) for details.
