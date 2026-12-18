@@ -445,6 +445,7 @@ async fn sudo_asks_the_phone_and_never_takes_a_plain_password() {
 #[tokio::test(flavor = "current_thread")]
 async fn terminals_come_back_after_a_restart() {
     let mut d = Daemon::start(json!({}));
+    let mirror = d.get("/api/term").await["build"].as_str().is_some_and(|b| !b.is_empty());
     let (_, s) = d.post("/api/term/new", json!({"kind": "shell", "cols": 90, "rows": 20})).await;
     let sid = s["id"].as_str().unwrap().to_string();
     let mut ws = d.ws(&format!("/term-ws/{sid}")).await;
@@ -455,6 +456,11 @@ async fn terminals_come_back_after_a_restart() {
     drop(ws);
     d.restart();
     let list = d.get("/api/term").await;
+    if !mirror {
+        // Without libghostty there is no screen checkpoint to restore.
+        assert!(list["sessions"].as_array().unwrap().is_empty());
+        return;
+    }
     let back = list["sessions"].as_array().unwrap().iter().find(|x| x["id"] == sid.as_str()).cloned().expect("the session came back");
     assert_eq!((back["restored"].as_bool(), back["running"].as_bool(), back["cols"].as_u64(), back["cwd"].as_str()), (Some(true), Some(true), Some(90), Some("/tmp")));
     let mut ws = d.ws(&format!("/term-ws/{sid}")).await;

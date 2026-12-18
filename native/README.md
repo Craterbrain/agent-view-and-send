@@ -22,7 +22,7 @@ The library in `src/` shares storage, authorization, transcript, event, child pr
 
 ## Verification
 
-The CLI and daemon integration tests use temporary profiles. They cover file handling, chat events, terminal replay, authorization and the Android sudo protocol. Install Hugo and a JDK for the Markdown and phone interoperability tests.
+The CLI and daemon integration tests use temporary profiles. They cover file handling, chat events, terminal replay, authorization and the Android sudo protocol. Install Hugo and a JDK for the Markdown and phone interoperability tests. Run `code-app/tools/fetch-libghostty.sh` for screen restoration. Without the mirror library the test checks that no stale terminal is listed after restart.
 
 ## Historical memory measurements
 
