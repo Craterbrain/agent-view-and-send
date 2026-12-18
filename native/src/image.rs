@@ -1,10 +1,9 @@
-//! Read the same headers as avs.term.image_size. Malformed or unusually
-//! long headers go to Python. Never allocate a decoded copy of a photo.
+//! Read image dimensions from headers without allocating a decoded copy of the photo.
 use base64::{Engine, engine::general_purpose::STANDARD};
 
 pub fn dimensions(data: &str) -> Option<(u32, u32)> {
     let bytes = data.as_bytes();
-    // Check the full body for noncanonical encodings, which Python may tolerate.
+    // Check the full body for noncanonical encodings.
     let plain = data.trim_end_matches('=');
     if !bytes.len().is_multiple_of(4)
         || data.len() - plain.len() > 2

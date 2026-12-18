@@ -15,30 +15,20 @@ fn transfer(mut op: impl FnMut() -> isize) -> isize {
     }
 }
 
-/// # Safety
-/// dest is exclusively writable for len bytes during the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_pty_read_v1(fd: i32, dest: *mut u8, len: usize) -> isize {
-    transfer(|| unsafe { libc::read(fd, dest.cast(), len) })
+/// A nonblocking read into buf: the count, or a negative errno.
+pub fn read(fd: i32, buf: &mut [u8]) -> isize {
+    transfer(|| unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) })
 }
 
-/// # Safety
-/// data is readable for len bytes. A short write consumes only that prefix.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_pty_write_v1(fd: i32, data: *const u8, len: usize) -> isize {
-    transfer(|| unsafe { libc::write(fd, data.cast(), len) })
-}
-
-/// # Safety
-/// size points to one initialized, writable winsize structure.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_pty_size_v1(fd: i32, size: *mut libc::winsize, set: bool) -> isize {
-    let op = if set {
-        libc::TIOCSWINSZ
-    } else {
-        libc::TIOCGWINSZ
+/// Set the window size: (rows, cols, x pixels, y pixels).
+pub fn resize(fd: i32, size: [u16; 4]) -> isize {
+    let mut ws = libc::winsize {
+        ws_row: size[0],
+        ws_col: size[1],
+        ws_xpixel: size[2],
+        ws_ypixel: size[3],
     };
-    transfer(|| unsafe { libc::ioctl(fd, op, size) as isize })
+    transfer(|| unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &mut ws) as isize })
 }
 
 #[cfg(test)]
@@ -47,13 +37,7 @@ mod tests {
     #[test]
     fn errors_are_negative_errno() {
         let mut buf = [0; 8];
-        assert_eq!(
-            unsafe { avs_pty_read_v1(-1, buf.as_mut_ptr(), 8) },
-            -(libc::EBADF as isize)
-        );
-        assert_eq!(
-            unsafe { avs_pty_write_v1(-1, buf.as_ptr(), 8) },
-            -(libc::EBADF as isize)
-        );
+        assert_eq!(read(-1, &mut buf), -(libc::EBADF as isize));
+        assert_eq!(resize(-1, [24, 80, 0, 0]), -(libc::EBADF as isize));
     }
 }

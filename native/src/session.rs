@@ -45,7 +45,7 @@ pub fn classify(raw: &[u8]) -> Action {
         return Ignore;
     }
     match r.kind {
-        Some("system") if r.subtype == Some("compact_boundary") => Decode, // Python needs the UUID
+        Some("system") if r.subtype == Some("compact_boundary") => Decode, // the full decoder needs the UUID
         Some("attachment") if r.attachment.and_then(|a| a.kind) == Some("queued_command") => {
             Activity
         }
@@ -81,17 +81,6 @@ pub fn classify(raw: &[u8]) -> Action {
         }
         _ => Ignore,
     }
-}
-
-/// # Safety
-/// The caller provides an immutable readable buffer for the duration of the call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_session_record_v1(data: *const u8, len: usize) -> u8 {
-    if data.is_null() || len > isize::MAX as usize {
-        return 0;
-    }
-    let raw = unsafe { std::slice::from_raw_parts(data, len) };
-    std::panic::catch_unwind(|| classify(raw) as u8).unwrap_or(0)
 }
 
 #[cfg(test)]

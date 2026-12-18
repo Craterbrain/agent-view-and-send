@@ -7,7 +7,7 @@ set -euo pipefail
 REPO=Craterbrain/libghostty-vt-builds
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="${OUT:-$HERE/native}"
-V="${1:-$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"].lstrip("v"))')}"
+V="${1:-$(curl -fsSL "https://api.github.com/repos/$REPO/releases/latest" | jq -er '.tag_name | ltrimstr("v")')}"
 BASE="https://github.com/$REPO/releases/download/v$V"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 for f in SHA256SUMS "libghostty-vt-$V-android.tar.gz" "libghostty-vt-$V-linux-x86_64.tar.gz"; do

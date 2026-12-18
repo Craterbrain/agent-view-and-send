@@ -1,0 +1,16 @@
+#!/bin/sh
+# AVS terminal sessions only (first on their PATH): sudo asks for the password on the phone (avs askpass) instead of
+# in the terminal. -S, -A and -n keep their own meaning; everything else goes to the real sudo unchanged.
+real="${AVS_REAL_SUDO:-/usr/bin/sudo}"
+for a in "$@"; do
+    case "$a" in
+        -S|--stdin|-A|--askpass|-n|--non-interactive|-k|-K|--reset-timestamp|--remove-timestamp|-V|--version|-h|--help) exec "$real" "$@" ;;
+        --) break ;;
+        -*) ;;
+        *) break ;;
+    esac
+done
+if [ -n "$AVS_ASKPASS_HELPER" ] && [ -S "$AVS_ASKPASS_SOCK" ]; then
+    SUDO_ASKPASS="$AVS_ASKPASS_HELPER" exec "$real" -A "$@"
+fi
+exec "$real" "$@"

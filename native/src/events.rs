@@ -33,50 +33,6 @@ impl Events {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn avs_events_new_v1(limit: usize, bytes: usize) -> *mut Events {
-    Box::into_raw(Box::new(Events::new(limit, bytes)))
-}
-
-/// # Safety
-/// Pass a live, exclusively owned handle from avs_events_new_v1 exactly once.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_events_free_v1(q: *mut Events) {
-    if !q.is_null() {
-        drop(unsafe { Box::from_raw(q) })
-    }
-}
-
-/// # Safety
-/// q is an exclusively owned live handle. data is readable for len bytes
-/// during this call and does not alias q.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_events_push_v1(q: *mut Events, data: *const u8, len: usize) -> bool {
-    if data.is_null() || len > isize::MAX as usize {
-        return false;
-    }
-    unsafe { (*q).push(std::slice::from_raw_parts(data, len)) }
-}
-
-/// # Safety
-/// q is live. out is writable and disjoint from q. Copy the returned bytes
-/// before modifying or freeing q. Null means the queue is empty.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_events_front_v1(q: *const Events, out: *mut usize) -> *const u8 {
-    let Some(frame) = (unsafe { &*q }).frames.front() else {
-        return std::ptr::null();
-    };
-    unsafe { *out = frame.len() };
-    frame.as_ptr()
-}
-
-/// # Safety
-/// q is an exclusively owned live handle. Invalidates the front pointer.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_events_pop_v1(q: *mut Events) {
-    unsafe { (*q).pop() };
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

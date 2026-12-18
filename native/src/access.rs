@@ -121,39 +121,6 @@ impl ReplayGuard {
     }
 }
 
-#[derive(Deserialize)]
-struct Check {
-    token: String,
-    request: Request,
-    now: f64,
-}
-
-/// # Safety
-/// data points to len readable bytes. pong is a separate writable buffer of
-/// 43 bytes. Only a verified discovery challenge writes the output.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_authorize_v1(data: *const u8, len: usize, pong: *mut u8) -> u16 {
-    if data.is_null() || pong.is_null() || len > isize::MAX as usize {
-        return 500;
-    }
-    let raw = unsafe { std::slice::from_raw_parts(data, len) };
-    std::panic::catch_unwind(|| {
-        let Ok(c) = serde_json::from_slice::<Check>(raw) else {
-            return 500;
-        };
-        match authorize(&c.token, &c.request, c.now) {
-            Decision::Allow => 0,
-            Decision::Pair => 303,
-            Decision::Deny(code) => code,
-            Decision::Discovery(value) => {
-                unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), pong, 43) };
-                0
-            }
-        }
-    })
-    .unwrap_or(500)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

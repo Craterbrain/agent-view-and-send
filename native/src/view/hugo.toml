@@ -1,0 +1,10 @@
+baseURL = '/'
+title = 'AVS'
+languageCode = 'en'
+relativeURLs = true
+uglyURLs = true
+disableKinds = ['taxonomy', 'term', 'RSS', 'sitemap', 'robotsTXT', '404', 'section']
+[markup.goldmark.renderer]
+  unsafe = true
+[markup.highlight]
+  codeFences = false

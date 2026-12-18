@@ -1,16 +1,20 @@
 //! Read-only chat operations shared by the daemon and future Rust hosts.
 use serde::Deserialize;
 pub mod access;
+pub mod claude;
+mod der;
 pub mod events;
+pub mod net;
 mod image;
 #[cfg(target_os = "linux")]
 pub mod process;
 #[cfg(target_os = "linux")]
 pub mod ptyio;
-pub mod registry;
 pub mod ring;
 pub mod session;
+pub mod store;
 pub mod transcript;
+pub mod view;
 
 pub fn cutoff(now: f64, newest: f64, days: f64, hours: f64) -> f64 {
     (now - days * 86400.).min(newest - hours * 3600.)
@@ -75,28 +79,6 @@ pub fn keep(source: Source, raw: &[u8]) -> bool {
             None | Some("system" | "attachment" | "user" | "assistant")
         ),
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn avs_cutoff_v1(now: f64, newest: f64, days: f64, hours: f64) -> f64 {
-    cutoff(now, newest, days, hours)
-}
-
-/// # Safety
-/// Caller supplies a readable, immutable buffer of len bytes for this call only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_keep_v1(source: u8, data: *const u8, len: usize) -> bool {
-    let source = match source {
-        1 => Source::Codex,
-        2 => Source::Claude,
-        3 => Source::Transcript,
-        _ => return true,
-    };
-    if data.is_null() || len > isize::MAX as usize {
-        return true;
-    }
-    let raw = unsafe { std::slice::from_raw_parts(data, len) };
-    std::panic::catch_unwind(|| keep(source, raw)).unwrap_or(true)
 }
 
 #[cfg(test)]

@@ -35,46 +35,6 @@ impl Ring {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn avs_ring_new_v1() -> *mut Ring {
-    Box::into_raw(Box::default())
-}
-
-/// # Safety
-/// Release a live, exclusively owned handle once.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_ring_free_v1(ring: *mut Ring) {
-    if !ring.is_null() {
-        drop(unsafe { Box::from_raw(ring) })
-    }
-}
-
-/// # Safety
-/// A live exclusive ring and a separate readable buffer for this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_ring_append_v1(
-    ring: *mut Ring,
-    data: *const u8,
-    len: usize,
-    limit: usize,
-) -> usize {
-    let ring = unsafe { &mut *ring };
-    ring.append(unsafe { std::slice::from_raw_parts(data, len) }, limit)
-}
-
-/// # Safety
-/// A live ring and a disjoint writable buffer for this call.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_ring_read_v1(
-    ring: *const Ring,
-    offset: usize,
-    dest: *mut u8,
-    len: usize,
-) -> bool {
-    let ring = unsafe { &*ring };
-    ring.read(offset, unsafe { std::slice::from_raw_parts_mut(dest, len) })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

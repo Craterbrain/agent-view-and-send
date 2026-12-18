@@ -10,43 +10,35 @@ fn invalid() -> io::Error {
     io::Error::from_raw_os_error(libc::EINVAL)
 }
 
-// argv, cwd and environment are byte strings. No shell, path expansion or
-// UTF-8 conversion. The caller supplies the exact environment for each chat.
-fn command(spec: &[u8]) -> io::Result<Command> {
-    let mut fields = spec.split(|b| *b == 0);
-    let cwd = fields.next().ok_or_else(invalid)?;
-    let argc = std::str::from_utf8(fields.next().ok_or_else(invalid)?)
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|n| *n > 0)
+/// Launch without a shell, with an explicit environment and no unrelated descriptors.
+pub fn build(
+    argv: &[std::ffi::OsString],
+    cwd: Option<&std::path::Path>,
+    env: &[(std::ffi::OsString, std::ffi::OsString)],
+) -> io::Result<Command> {
+    let (binary, args) = argv
+        .split_first()
+        .filter(|(b, _)| !b.is_empty())
         .ok_or_else(invalid)?;
-    let binary = fields
-        .next()
-        .filter(|b| !b.is_empty())
-        .ok_or_else(invalid)?;
-    let mut cmd = Command::new(OsStr::from_bytes(binary));
-    for _ in 1..argc {
-        cmd.arg(OsStr::from_bytes(fields.next().ok_or_else(invalid)?));
+    let invalid_field = |s: &OsStr| s.as_bytes().contains(&0);
+    if argv.iter().any(|s| invalid_field(s))
+        || cwd.is_some_and(|p| invalid_field(p.as_os_str()))
+        || env.iter().any(|(k, v)| {
+            k.is_empty() || k.as_bytes().contains(&b'=') || invalid_field(k) || invalid_field(v)
+        })
+    {
+        return Err(invalid());
     }
-    if !cwd.is_empty() {
-        cmd.current_dir(OsStr::from_bytes(cwd));
-    }
-    cmd.env_clear();
-    for field in fields {
-        let i = field
-            .iter()
-            .position(|b| *b == b'=')
-            .filter(|i| *i > 0)
-            .ok_or_else(invalid)?;
-        cmd.env(
-            OsStr::from_bytes(&field[..i]),
-            OsStr::from_bytes(&field[i + 1..]),
-        );
+    let mut cmd = Command::new(binary);
+    cmd.args(args)
+        .env_clear()
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    if let Some(dir) = cwd.filter(|p| !p.as_os_str().is_empty()) {
+        cmd.current_dir(dir);
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    // Like Python close_fds=True, including explicitly inheritable descriptors.
     // Only an async-signal-safe syscall is made between fork and exec.
     unsafe {
         cmd.pre_exec(|| {
@@ -63,6 +55,38 @@ fn command(spec: &[u8]) -> io::Result<Command> {
         });
     }
     Ok(cmd)
+}
+
+pub struct Spawned {
+    pub pid: i32,
+    pub stdin: OwnedFd,
+    pub stdout: OwnedFd,
+    pub pidfd: OwnedFd,
+}
+
+/// Start a provider with stdin and stdout pipes and a pidfd. Never retried: it may have executed.
+pub fn spawn(cmd: Command) -> io::Result<Spawned> {
+    let [pid, stdin, stdout, pidfd] = start(cmd)?;
+    unsafe {
+        Ok(Spawned {
+            pid,
+            stdin: OwnedFd::from_raw_fd(stdin),
+            stdout: OwnedFd::from_raw_fd(stdout),
+            pidfd: OwnedFd::from_raw_fd(pidfd),
+        })
+    }
+}
+
+/// Start a program on a new PTY as its session leader: (pid, nonblocking master, pidfd).
+pub fn spawn_pty(cmd: Command, size: &libc::winsize) -> io::Result<(i32, OwnedFd, OwnedFd)> {
+    let [pid, master, pidfd] = terminal(cmd, size)?;
+    unsafe {
+        Ok((
+            pid,
+            OwnedFd::from_raw_fd(master),
+            OwnedFd::from_raw_fd(pidfd),
+        ))
+    }
 }
 
 fn watch(child: &mut Child) -> io::Result<OwnedFd> {
@@ -135,89 +159,32 @@ fn terminal(mut cmd: Command, size: &libc::winsize) -> io::Result<[i32; 3]> {
     ])
 }
 
-/// # Safety
-/// Input is readable for len bytes, size points to a winsize. A non-null
-/// output receives pid, owned PTY master and owned pidfd. Null validates only.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_terminal_v1(
-    data: *const u8,
-    len: usize,
-    size: *const libc::winsize,
-    out: *mut i32,
-) -> i32 {
-    if data.is_null() || size.is_null() || len > isize::MAX as usize {
-        return libc::EINVAL;
-    }
-    let spec = unsafe { std::slice::from_raw_parts(data, len) };
-    std::panic::catch_unwind(|| {
-        let result = command(spec).and_then(|cmd| {
-            if !out.is_null() {
-                let handles = terminal(cmd, unsafe { &*size })?;
-                unsafe { std::ptr::copy_nonoverlapping(handles.as_ptr(), out, 3) };
-            }
-            Ok(())
-        });
-        result
-            .err()
-            .map_or(0, |e| e.raw_os_error().unwrap_or(libc::EIO))
-    })
-    .unwrap_or(libc::EIO)
-}
-
-/// # Safety
-/// The input is readable for len bytes. out must be null (validate only)
-/// or writable for four ints. Successful launch transfers all three fds.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_launch_v1(data: *const u8, len: usize, out: *mut i32) -> i32 {
-    if data.is_null() || len > isize::MAX as usize {
-        return libc::EINVAL;
-    }
-    let spec = unsafe { std::slice::from_raw_parts(data, len) };
-    std::panic::catch_unwind(|| {
-        let result = command(spec).and_then(|cmd| {
-            if !out.is_null() {
-                let handles = start(cmd)?;
-                unsafe { std::ptr::copy_nonoverlapping(handles.as_ptr(), out, 4) };
-            }
-            Ok(())
-        });
-        result
-            .err()
-            .map_or(0, |e| e.raw_os_error().unwrap_or(libc::EIO))
-    })
-    .unwrap_or(libc::EIO)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn avs_stop_v1(fd: i32, force: bool) -> i32 {
+/// Signal the process identified by its pidfd, even if the PID has been reused.
+pub fn stop(pidfd: &OwnedFd, force: bool) -> io::Result<()> {
     let sig = if force { libc::SIGKILL } else { libc::SIGTERM };
     if unsafe {
         libc::syscall(
             libc::SYS_pidfd_send_signal,
-            fd,
+            pidfd.as_raw_fd(),
             sig,
             std::ptr::null::<libc::siginfo_t>(),
             0u32,
         )
     } < 0
     {
-        return io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO);
+        return Err(io::Error::last_os_error());
     }
-    0
+    Ok(())
 }
 
-/// # Safety
-/// code must point to a writable int. Call from the pidfd readiness handler.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn avs_reap_v1(fd: i32, code: *mut i32) -> i32 {
+/// Return the exit code, negative terminating signal, or None while running.
+pub fn reap(pidfd: &OwnedFd) -> io::Result<Option<i32>> {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     loop {
         if unsafe {
             libc::waitid(
                 libc::P_PIDFD,
-                fd as _,
+                pidfd.as_raw_fd() as _,
                 &mut info,
                 libc::WEXITED | libc::WNOHANG,
             )
@@ -225,44 +192,41 @@ pub unsafe extern "C" fn avs_reap_v1(fd: i32, code: *mut i32) -> i32 {
         {
             break;
         }
-        let err = io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO);
-        if err != libc::EINTR {
-            return err;
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(err);
         }
     }
     if unsafe { info.si_pid() } == 0 {
-        return libc::EAGAIN;
+        return Ok(None);
     }
     let status = unsafe { info.si_status() };
-    unsafe {
-        *code = if info.si_code == libc::CLD_EXITED {
-            status
-        } else {
-            -status
-        }
-    };
-    0
+    Ok(Some(if info.si_code == libc::CLD_EXITED {
+        status
+    } else {
+        -status
+    }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
-    fn rejects_incomplete_launch() {
-        for spec in [
-            b"".as_slice(),
-            b"\x000\x00cmd",
-            b"\x002\x00cmd",
-            b"\x001\x00cmd\x00bad",
-        ] {
-            assert!(command(spec).is_err());
-        }
+    fn rejects_invalid_launch() {
+        assert!(build(&[], None, &[]).is_err());
+        let argv = ["cmd".into()];
+        assert!(build(&argv, None, &[("a=b".into(), "".into())]).is_err());
+        assert!(build(&argv, Some(std::path::Path::new("a\0b")), &[]).is_err());
+        assert!(build(&["cmd".into(), "a\0b".into()], None, &[]).is_err());
     }
     #[test]
     fn preserves_boundaries() {
-        let cmd = command(b"/tmp\x003\x00/bin/echo\x00\x00a b\x00X=a=b").unwrap();
+        let cmd = build(
+            &["/bin/echo".into(), "".into(), "a b".into()],
+            Some(std::path::Path::new("/tmp")),
+            &[("X".into(), "a=b".into())],
+        )
+        .unwrap();
         assert_eq!(cmd.get_args().collect::<Vec<_>>(), ["", "a b"]);
         assert_eq!(cmd.get_envs().next().unwrap().1.unwrap(), "a=b");
     }

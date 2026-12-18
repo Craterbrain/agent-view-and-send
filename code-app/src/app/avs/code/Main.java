@@ -216,6 +216,18 @@ public class Main extends Activity implements Net.Events {
             case "reset":
                 reload(s);
                 return;
+            case "moved": {                                              // /clear: the running chat went on in a new session
+                String from = e.optString("from");
+                chats.remove(from);
+                chats.put(s, e);
+                if (from.equals(sid)) {
+                    String draft = prefs.getString("draft:" + from, null);
+                    if (draft != null) prefs.edit().remove("draft:" + from).putString("draft:" + s, draft).apply();
+                    sid = s; newCwd = null; showChat();                  // its items come from the new transcript
+                    return;
+                }
+                break;
+            }
             case "ask":
                 if (!answered.contains(e.optString("id"))) asks.put(e.optString("id"), e);
                 break;
@@ -1304,6 +1316,13 @@ public class Main extends Activity implements Net.Events {
             }
             case "thinking": {
                 TextView t = u.text(e.open ? it.optString("text") : "Thinking", 13, u.mute);
+                t.setTypeface(Typeface.create("sans-serif", Typeface.ITALIC));
+                t.setOnClickListener(v -> { e.open = !e.open; e.view = null; adapter.notifyDataSetChanged(); });
+                wrap.addView(t);
+                break;
+            }
+            case "summary": {                                        // what a compaction kept: folded like thinking
+                TextView t = u.text(e.open ? it.optString("text") : "Summary of the earlier conversation", 13, u.mute);
                 t.setTypeface(Typeface.create("sans-serif", Typeface.ITALIC));
                 t.setOnClickListener(v -> { e.open = !e.open; e.view = null; adapter.notifyDataSetChanged(); });
                 wrap.addView(t);

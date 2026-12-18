@@ -14,7 +14,7 @@ import java.util.concurrent.Executors;
 import app.avs.code.term.Ghostty;
 
 /**
- * One terminal session on the PC (avs/term.py), mirrored into a libghostty-vt terminal here.
+ * One terminal session on the PC (native/src/bin/avs/serve/term.rs), mirrored into a libghostty-vt terminal here.
  *
  * The phone keeps `have`: the stream offset it has applied up to. On every (re)connect it says hello with that offset and
  * its size; the PC replays from there, or sends a snapshot if the offset has left its ring. Frames carry offsets, so an

@@ -11,7 +11,7 @@ import javax.crypto.*;
 import javax.crypto.spec.GCMParameterSpec;
 import javax.crypto.spec.SecretKeySpec;
 
-/** Matches avs/sudo_channel.py. Each connection authenticates fresh ECDH keys with the paired PC's TLS key. */
+/** Matches native/src/bin/avs/serve/term.rs. Each connection authenticates fresh ECDH keys with the paired PC's TLS key. */
 final class SudoChannel {
     private final KeyPair phone;
     private SecretKeySpec incoming, outgoing;
